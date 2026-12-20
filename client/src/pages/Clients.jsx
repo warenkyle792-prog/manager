@@ -1,4 +1,5 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import { useLocation } from 'react-router-dom';
 import { Plus, Pencil, Trash2, Ban, CheckCircle, X, Eye, ArrowUpDown } from 'lucide-react';
 import { get, post, put, del, fmtKSh } from '../api';
 import { useAuth } from '../AuthContext';
@@ -12,7 +13,7 @@ export default function Clients() {
   const { isMaster } = useAuth();
   const [data, setData] = useState({ rows: [], total: 0, page: 1, limit: 10 });
   const [page, setPage] = useState(1);
-  const [q, setQ] = useState('');
+  const [q, setQ] = useState(() => new URLSearchParams(window.location.search).get('q') || '');
   const [status, setStatus] = useState('');
   const [sort, setSort] = useState('id');
   const [dir, setDir] = useState('desc');
@@ -24,6 +25,8 @@ export default function Clients() {
   const [form, setForm] = useState(empty);
   const [confirm, setConfirm] = useState(null);
   const [summary, setSummary] = useState(null);
+  const loc = useLocation();
+  const firstQ = useRef(true);
 
   const load = () => {
     setLoading(true); setErr('');
@@ -33,7 +36,15 @@ export default function Clients() {
     get(`/api/clients?${p}`).then(setData).catch(e => setErr(e.message)).finally(() => setLoading(false));
   };
   useEffect(load, [page, sort, dir, status]);
-  useEffect(() => { const t = setTimeout(() => { setPage(1); load(); }, 350); return () => clearTimeout(t); }, [q]);
+  useEffect(() => {
+    if (firstQ.current) { firstQ.current = false; return; } // skip mount: [page] effect already loaded
+    const t = setTimeout(() => { setPage(1); load(); }, 350);
+    return () => clearTimeout(t);
+  }, [q]);
+  useEffect(() => {
+    const uq = new URLSearchParams(loc.search).get('q') || '';
+    if (uq && uq !== q) setQ(uq);
+  }, [loc.search]);
   useEffect(() => { if (toast) { const t = setTimeout(() => setToast(''), 3000); return () => clearTimeout(t); } }, [toast]);
 
   const toggleSort = (key) => {

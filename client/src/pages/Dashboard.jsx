@@ -21,8 +21,8 @@ export default function Dashboard() {
   const [err, setErr] = useState('');
   const [range, setRange] = useState('30');
 
-  const load = () => { setErr(''); get('/api/dashboard/stats').then(setStats).catch(e => setErr(e.message)); };
-  useEffect(load, []);
+  const load = () => { setErr(''); get(`/api/dashboard/stats?days=${range}`).then(setStats).catch(e => setErr(e.message)); };
+  useEffect(load, [range]);
 
   if (err) return <ErrorBox message={err} onRetry={load}/>;
   if (!stats) return <div className="card"><Spinner label="Loading dashboard…"/></div>;
@@ -86,7 +86,7 @@ export default function Dashboard() {
           </div>
           <div style={{ height: 240 }}>
             <ResponsiveContainer width="100%" height="100%">
-              <AreaChart data={stats.series.slice(-Number(range))}>
+              <AreaChart data={stats.series}>
                 <defs>
                   <linearGradient id="gRev" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor="#E3D5BC" stopOpacity={0.35}/><stop offset="100%" stopColor="#E3D5BC" stopOpacity={0}/></linearGradient>
                   <linearGradient id="gOrd" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor="#9A958A" stopOpacity={0.25}/><stop offset="100%" stopColor="#9A958A" stopOpacity={0}/></linearGradient>
@@ -101,7 +101,7 @@ export default function Dashboard() {
               </AreaChart>
             </ResponsiveContainer>
           </div>
-          <div style={{ fontSize: 11.5, color: 'var(--muted)', marginTop: 6 }}>Real daily totals from the orders table — no synthetic data.</div>
+          <div style={{ fontSize: 11.5, color: 'var(--muted)', marginTop: 6 }}>Real daily totals from the orders table over the last {stats.days || range} days — no synthetic data.</div>
         </div>
 
         <div className="card">

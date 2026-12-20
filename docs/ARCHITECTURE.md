@@ -38,7 +38,7 @@
 | `CLIENT_OWNER` | Own client | Full control of own business + staff |
 | `CLIENT_STAFF` | Own client | Permission-gated (e.g. `orders:view`) |
 
-## 3. Data model (PostgreSQL — applied by migrations 001–004)
+## 3. Data model (PostgreSQL — applied by migrations 001–005)
 
 - `clients(id, name, slug UNIQUE, domain, business_type, plan, status, modules JSONB, contact_email, phone)`
 - `users(id, email UNIQUE, password_hash, name, role, client_id FK, permissions JSONB, is_active, failed_attempts, locked_until, reset_token_hash, reset_expires)`
@@ -75,11 +75,23 @@ GET  /api/analytics/sales|orders|customers|products (+ ?format=csv export)
 GET  /api/system/health|security|metrics|errors   (masters only)
 GET  /api/orders/:id  (items + history) | PUT /api/orders/:id/status
 PUT  /api/payments/:id/refund  |  GET /api/websites/:id/activity
+GET  /api/{websites,bookings,products,payments,staff}/:id   (tenant-scoped)
+POST /api/system/backup   GET /api/system/backups           (masters only)
+GET  /api/dashboard/stats?days=7|30|90
+GET  /api/{products,customers,payments}?format=page&page&limit → {rows,total}
+PUT  /api/settings  (maintenance_mode, session_hours 1–72, support_email)
 ```
 
 Permission suffixes on list/detail routes: `orders:view`, `products:view`,
 `customers:view`, `payments:view`, `bookings:view`, `websites:view` — checked
 server-side for every non-bypass role.
+
+**Phase 2 additions:** per-user `session_version` (migration 005) revokes all
+JWTs on password change/reset/suspend/delete; status CHECK constraints on
+tenant tables; `error_logs`/`api_metrics` retention cleanup; maintenance mode
+(503 for non-masters, 10 s cache invalidated by settings writes); online
+backup (`dumpDataDir` → gzip tar); graceful SIGTERM shutdown; production
+boot guards (JWT_SECRET fail-fast, no demo seed, one-time admin).
 
 ## 5. ASP.NET Core mapping (if you standardize on .NET)
 

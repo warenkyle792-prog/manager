@@ -14,25 +14,42 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { q, one, run, j, fmt, fmtAll, migrate, migrationStatus, audit, notify, getSetting, setSetting, DB_PATH } from './db.js';
+import { db, q, one, run, j, fmt, fmtAll, migrate, migrationStatus, audit, notify, getSetting, setSetting, cleanupMetrics, backupDataDir, DB_PATH } from './db.js';
 import { seed } from './seed.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
 const PORT = process.env.PORT || 3001;
-const JWT_SECRET = process.env.JWT_SECRET || 'velcor-dev-secret-change-in-production-32chars!!';
 const isProd = process.env.NODE_ENV === 'production';
+const JWT_SECRET = process.env.JWT_SECRET || 'velcor-dev-secret-change-in-production-32chars!!';
+// Secret management: never run production on the development secret.
+if (isProd && (!process.env.JWT_SECRET || JWT_SECRET.length < 32 || JWT_SECRET.startsWith('velcor-dev-secret'))) {
+  console.error('FATAL: set a strong JWT_SECRET (32+ chars, not the dev default) before running with NODE_ENV=production.');
+  process.exit(1);
+}
 const STARTED = Date.now();
+// Error messages: never leak internals in production.
+const emsg = (e) => (isProd ? 'Internal server error' : (e && e.message) || 'Unexpected error');
+const rmsg = (e) => (isProd ? 'Request could not be processed' : (e && e.message) || 'Request failed');
+const logErr = (e) => console.error(`[${new Date().toISOString()}]`, e);
 
 app.use(helmet({ contentSecurityPolicy: false }));
-app.use(cors({ origin: true, credentials: true }));
+// CORS: permissive in development; in production only explicit origins
+// (same-origin deployments need no CORS at all — SERVE_CLIENT handles that).
+const corsOrigins = process.env.CORS_ORIGIN ? process.env.CORS_ORIGIN.split(',').map(s => s.trim()).filter(Boolean) : null;
+app.use(cors({ origin: corsOrigins ? corsOrigins : !isProd, credentials: true }));
+if (isProd) app.set('trust proxy', 1); // real client IP for rate limiting + audit behind nginx
 app.use(express.json({ limit: '6mb' })); // allows base64 image uploads
 app.use(cookieParser());
 
-// ---------- static uploads ----------
+// ---------- static uploads (locked-down headers: never executable) ----------
 const UPLOAD_DIR = path.join(__dirname, 'uploads');
 fs.mkdirSync(UPLOAD_DIR, { recursive: true });
-app.use('/uploads', express.static(UPLOAD_DIR, { maxAge: '7d', immutable: true }));
+app.use('/uploads', (req, res, next) => {
+  res.setHeader('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; sandbox");
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  next();
+}, express.static(UPLOAD_DIR, { maxAge: '7d', immutable: true }));
 
 // ---------- CSRF: double-submit cookie ----------
 app.use((req, res, next) => {
@@ -83,11 +100,19 @@ const safeUser = (u) => ({
 });
 
 function signToken(u, hours) {
-  return jwt.sign({ id: u.id, email: u.email, role: u.role, client_id: u.client_id }, JWT_SECRET, { expiresIn: `${hours}h` });
+  return jwt.sign({ id: u.id, email: u.email, role: u.role, client_id: u.client_id, v: u.session_version || 0 }, JWT_SECRET, { expiresIn: `${hours}h` });
 }
 async function sessionHours() {
   const h = Number(await getSetting('session_hours', '8'));
   return h > 0 && h <= 72 ? h : 8;
+}
+// Maintenance mode (system setting), cached 10s to avoid a query per request.
+let maintCache = { value: 'off', at: 0 };
+async function maintenanceOn() {
+  if (Date.now() - maintCache.at > 10000) {
+    maintCache = { value: await getSetting('maintenance_mode', 'off'), at: Date.now() };
+  }
+  return maintCache.value === 'on';
 }
 async function requireAuth(req, res, next) {
   try {
@@ -96,12 +121,18 @@ async function requireAuth(req, res, next) {
     const payload = jwt.verify(tok, JWT_SECRET);
     const u = await one('SELECT * FROM users WHERE id = $1', [payload.id]);
     if (!u || !u.is_active) return res.status(401).json({ error: 'Account disabled' });
+    // session revocation: password reset/change or admin action bumps session_version
+    if ((u.session_version || 0) !== (payload.v || 0)) return res.status(401).json({ error: 'Session revoked. Please sign in again.' });
     if (u.locked_until && new Date(u.locked_until) > new Date()) return res.status(423).json({ error: 'Account locked. Try again later.' });
     if (isClient(u)) {
       const c = await one('SELECT * FROM clients WHERE id = $1', [u.client_id]);
       if (!c) return res.status(403).json({ error: 'Client not found' });
       if (c.status === 'Suspended') return res.status(403).json({ error: 'Your client account is suspended. Contact VELCOR support.' });
       req.client = c;
+    }
+    // Maintenance mode: masters keep working, everyone else is stopped at the API.
+    if (!MASTER_ROLES.includes(u.role) && !req.path.startsWith('/api/auth/') && await maintenanceOn()) {
+      return res.status(503).json({ error: 'Maintenance in progress. Please try again shortly.' });
     }
     req.user = u;
     next();
@@ -155,6 +186,7 @@ app.use('/api', (req, res, next) => {
 
 // ---------- AUTH ----------
 const loginLimiter = rateLimit({ windowMs: 15 * 60 * 1000, max: 30, message: { error: 'Too many login attempts. Try again in 15 minutes.' } });
+const authLimiter = rateLimit({ windowMs: 15 * 60 * 1000, max: 30, message: { error: 'Too many attempts. Try again in 15 minutes.' } });
 app.post('/api/auth/login', loginLimiter, async (req, res) => {
   try {
     const { email, password } = req.body || {};
@@ -178,11 +210,12 @@ app.post('/api/auth/login', loginLimiter, async (req, res) => {
       }
     }
     await q('UPDATE users SET failed_attempts = 0, locked_until = NULL, last_login = now() WHERE id = $1', [u.id]);
-    const token = signToken(u, await sessionHours());
-    res.cookie('velcor_token', token, { httpOnly: true, sameSite: 'lax', secure: isProd, maxAge: 8 * 60 * 60 * 1000 });
+    const hours = await sessionHours();
+    const token = signToken(u, hours);
+    res.cookie('velcor_token', token, { httpOnly: true, sameSite: 'lax', secure: isProd, maxAge: hours * 60 * 60 * 1000 });
     await audit(u.id, u.client_id, 'LOGIN', `${u.name} signed in`, req.ip);
     res.json({ user: safeUser(u) });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { logErr(e); res.status(500).json({ error: emsg(e) }); }
 });
 app.post('/api/auth/logout', requireAuth, async (req, res) => {
   await audit(req.user.id, req.user.client_id, 'LOGOUT', `${req.user.name} signed out`, req.ip);
@@ -196,7 +229,7 @@ app.get('/api/auth/me', requireAuth, async (req, res) => {
   }
   res.json(out);
 });
-app.post('/api/auth/forgot', async (req, res) => {
+app.post('/api/auth/forgot', authLimiter, async (req, res) => {
   try {
     const { email } = req.body || {};
     if (!validEmail(email)) return res.status(400).json({ error: 'Valid email required' });
@@ -210,27 +243,31 @@ app.post('/api/auth/forgot', async (req, res) => {
       if (!isProd) return res.json({ ok: true, dev_token: token, message: 'Dev mode: use dev_token to reset (in production this is emailed).' });
     }
     res.json({ ok: true, message: 'If an account exists for that email, a reset link has been sent.' });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { logErr(e); res.status(500).json({ error: emsg(e) }); }
 });
-app.post('/api/auth/reset', async (req, res) => {
+app.post('/api/auth/reset', authLimiter, async (req, res) => {
   try {
     const { token, password } = req.body || {};
     if (!token || !password || password.length < 8) return res.status(400).json({ error: 'Token and password (min 8 chars) required' });
     const hash = crypto.createHash('sha256').update(token).digest('hex');
     const u = await one('SELECT * FROM users WHERE reset_token_hash = $1', [hash]);
     if (!u || new Date(u.reset_expires) < new Date()) return res.status(400).json({ error: 'Reset token invalid or expired' });
-    await q('UPDATE users SET password_hash = $1, reset_token_hash = NULL, reset_expires = NULL, failed_attempts = 0, locked_until = NULL WHERE id = $2',
+    await q('UPDATE users SET password_hash = $1, reset_token_hash = NULL, reset_expires = NULL, failed_attempts = 0, locked_until = NULL, session_version = session_version + 1 WHERE id = $2',
       [bcrypt.hashSync(password, 10), u.id]);
     await audit(u.id, u.client_id, 'PASSWORD_RESET', 'Password reset completed', req.ip);
     res.json({ ok: true });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { logErr(e); res.status(500).json({ error: emsg(e) }); }
 });
-app.post('/api/auth/change-password', requireAuth, async (req, res) => {
+app.post('/api/auth/change-password', authLimiter, requireAuth, async (req, res) => {
   const { current, next } = req.body || {};
   if (!current || !next || next.length < 8) return res.status(400).json({ error: 'Current and new password (min 8 chars) required' });
   if (!(await bcrypt.compare(current, req.user.password_hash))) return res.status(401).json({ error: 'Current password incorrect' });
-  await q('UPDATE users SET password_hash = $1 WHERE id = $2', [bcrypt.hashSync(next, 10), req.user.id]);
+  // rotate the session version → every outstanding JWT (including this one) is revoked; re-login issues a fresh one
+  await q('UPDATE users SET password_hash = $1, session_version = session_version + 1 WHERE id = $2', [bcrypt.hashSync(next, 10), req.user.id]);
   await audit(req.user.id, req.user.client_id, 'PASSWORD_CHANGED', 'Password changed', req.ip);
+  const hours = await sessionHours();
+  const token = signToken({ ...req.user, session_version: (req.user.session_version || 0) + 1 }, hours);
+  res.cookie('velcor_token', token, { httpOnly: true, sameSite: 'lax', secure: isProd, maxAge: hours * 60 * 60 * 1000 });
   res.json({ ok: true });
 });
 
@@ -252,16 +289,17 @@ app.get('/api/dashboard/stats', requireAuth, async (req, res) => {
     const payments = (await one(`SELECT COALESCE(SUM(amount),0)::int AS s FROM payments ${C}`, P)).s;
     const visitors = (await one(`SELECT COALESCE(SUM(visitors),0)::int AS s FROM websites ${C}`, P)).s;
 
-    // Real 30-day series: daily revenue + daily order counts from orders table
+    // Real daily series (7/30/90 days) from the orders table — never synthetic
+    const days = [7, 30, 90].includes(int(req.query.days, 30)) ? int(req.query.days, 30) : 30;
     const daily = await q(
       `SELECT to_char(created_at, 'YYYY-MM-DD') AS d,
               COALESCE(SUM(total) FILTER (WHERE status <> 'Cancelled'),0)::int AS revenue,
               COUNT(*)::int AS orders
-       FROM orders ${C ? C + ' AND' : 'WHERE'} created_at >= now() - interval '30 days'
+       FROM orders ${C ? C + ' AND' : 'WHERE'} created_at >= now() - interval '${days} days'
        GROUP BY 1 ORDER BY 1`, P);
     const byDate = Object.fromEntries(daily.map(r => [r.d, r]));
     const series = [];
-    for (let i = 29; i >= 0; i--) {
+    for (let i = days - 1; i >= 0; i--) {
       const dt = new Date(Date.now() - i * 86400000);
       const key = dt.toISOString().slice(0, 10);
       const row = byDate[key];
@@ -281,15 +319,15 @@ app.get('/api/dashboard/stats', requireAuth, async (req, res) => {
     const recent = fmtAll(await q(
       `SELECT a.*, u.name AS user_name FROM audit_logs a LEFT JOIN users u ON u.id = a.user_id
        ${cid ? 'WHERE a.client_id = $1' : ''} ORDER BY a.id DESC LIMIT 8`, P));
-    const recentClients = fmtAll(await q(`SELECT * FROM clients ${C} ORDER BY id DESC LIMIT 5`, P));
+    const recentClients = fmtAll(await q(`SELECT * FROM clients ${cid ? 'WHERE id = $1' : ''} ORDER BY id DESC LIMIT 5`, P));
     const orderStats = await q(`SELECT status, COUNT(*)::int AS c FROM orders ${C} GROUP BY status`, P);
     const health = {
       db: 'ok', uptime_hours: Math.round((Date.now() - STARTED) / 36000) / 10,
       migrations: (await one('SELECT COUNT(*)::int AS c FROM migrations')).c,
       api_avg_ms: Math.round((await one('SELECT COALESCE(AVG(duration_ms),0) AS a FROM api_metrics WHERE created_at >= now() - interval \'1 hour\'')).a),
     };
-    res.json({ clients, websites, websitesOnline, websitesSuspended, revenue, visitors, orders, products, customers, payments, series, dist, topWebsites, recent, recentClients, orderStats, growth, health });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+    res.json({ clients, websites, websitesOnline, websitesSuspended, revenue, visitors, orders, products, customers, payments, series, dist, topWebsites, recent, recentClients, orderStats, growth, health, days });
+  } catch (e) { logErr(e); res.status(500).json({ error: emsg(e) }); }
 });
 
 // ---------- CLIENTS ----------
@@ -312,7 +350,7 @@ app.get('/api/clients', requireAuth, async (req, res) => {
     const rows = fmtAll(await q(`SELECT * FROM clients ${w} ORDER BY ${sort} ${dir} LIMIT ${limit} OFFSET ${offset}`, args));
     if (req.query.format === 'page') return res.json({ rows, total, page, limit });
     res.json(rows);
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { logErr(e); res.status(500).json({ error: emsg(e) }); }
 });
 app.post('/api/clients', requireAuth, requireRole('SUPER_ADMIN'), async (req, res) => {
   try {
@@ -336,7 +374,7 @@ app.post('/api/clients', requireAuth, requireRole('SUPER_ADMIN'), async (req, re
     await audit(req.user.id, c.id, 'CLIENT_CREATED', `${name} created`, req.ip);
     await notify(req.user.id, 'New client registered', `${name} joined VELCOR Admin System`);
     res.status(201).json(fmt(c));
-  } catch (e) { res.status(400).json({ error: e.message }); }
+  } catch (e) { logErr(e); res.status(400).json({ error: rmsg(e) }); }
 });
 app.get('/api/clients/:id', requireAuth, async (req, res) => {
   const c = await one('SELECT * FROM clients WHERE id = $1', [req.params.id]);
@@ -368,11 +406,16 @@ app.put('/api/clients/:id', requireAuth, async (req, res) => {
   if (!assertClientAccess(req, c.id)) return res.status(403).json({ error: 'Access denied' });
   if (isClient(req.user) && req.user.role !== 'CLIENT_OWNER') return res.status(403).json({ error: 'Insufficient permissions' });
   const { name, domain, business_type, plan, contact_email, phone, modules, status } = req.body || {};
-  const allowedStatus = isMaster(req.user) ? (status || c.status) : c.status;
+  if (contact_email !== undefined && contact_email !== null && contact_email !== '' && !validEmail(contact_email)) {
+    return res.status(400).json({ error: 'Valid contact email required' });
+  }
+  const master = isMaster(req.user);
+  const allowedStatus = master ? (status || c.status) : c.status;      // status is master-managed
+  const allowedPlan = master ? (plan || c.plan) : c.plan;              // plan/billing is master-managed
   const updated = await q(
     `UPDATE clients SET name = $1, domain = $2, business_type = $3, plan = $4, contact_email = $5, phone = $6, modules = $7, status = $8
      WHERE id = $9 RETURNING *`,
-    [esc(name || c.name), esc(domain || c.domain), esc(business_type || c.business_type), esc(plan || c.plan),
+    [esc(name || c.name), esc(domain || c.domain), esc(business_type || c.business_type), esc(allowedPlan),
      contact_email || c.contact_email, esc(phone || c.phone),
      JSON.stringify(modules && modules.length ? modules : arr(c.modules, [])), allowedStatus, c.id]);
   await audit(req.user.id, c.id, 'CLIENT_UPDATED', `${c.name} updated`, req.ip);
@@ -423,6 +466,8 @@ app.put('/api/subscriptions/:id', requireAuth, requireRole('SUPER_ADMIN'), async
   const s = await one('SELECT * FROM subscriptions WHERE id = $1', [req.params.id]);
   if (!s) return res.status(404).json({ error: 'Subscription not found' });
   const { plan, status, amount, expires_at } = req.body || {};
+  if (plan && !['Starter', 'Growth', 'Scale'].includes(plan)) return res.status(400).json({ error: 'Invalid plan' });
+  if (status && !['Active', 'Trial', 'Suspended', 'Cancelled'].includes(status)) return res.status(400).json({ error: 'Invalid status' });
   const r = await q('UPDATE subscriptions SET plan = $1, status = $2, amount = $3, expires_at = $4 WHERE id = $5 RETURNING *',
     [esc(plan || s.plan), esc(status || s.status), int(amount, s.amount), expires_at ?? s.expires_at, s.id]);
   await audit(req.user.id, s.client_id, 'SUBSCRIPTION_UPDATED', `Plan → ${plan || s.plan} (${status || s.status})`, req.ip);
@@ -437,7 +482,7 @@ app.get('/api/websites', requireAuth, async (req, res) => {
      ${cid ? 'WHERE w.client_id = $1' : ''} ORDER BY w.id DESC`, cid ? [cid] : []));
   res.json(rows);
 });
-app.post('/api/websites', requireAuth, async (req, res) => {
+app.post('/api/websites', requireAuth, requireRole('SUPER_ADMIN', 'VELCOR_STAFF', 'CLIENT_OWNER'), async (req, res) => {
   let { client_id, name, domain, status, modules } = req.body || {};
   if (!name || !domain) return res.status(400).json({ error: 'Name and domain required' });
   if (isClient(req.user)) client_id = req.user.client_id;
@@ -448,16 +493,26 @@ app.post('/api/websites', requireAuth, async (req, res) => {
   await audit(req.user.id, Number(client_id), 'WEBSITE_CREATED', `${name} created`, req.ip);
   res.status(201).json(fmt(r[0]));
 });
-app.put('/api/websites/:id', requireAuth, async (req, res) => {
+app.get('/api/websites/:id', requireAuth, async (req, res) => {
+  const w = await one('SELECT * FROM websites WHERE id = $1', [req.params.id]);
+  if (!w) return res.status(404).json({ error: 'Website not found' });
+  if (!assertClientAccess(req, w.client_id)) return res.status(403).json({ error: 'Access denied' });
+  res.json(fmt(w));
+});
+app.put('/api/websites/:id', requireAuth, requireRole('SUPER_ADMIN', 'VELCOR_STAFF', 'CLIENT_OWNER'), async (req, res) => {
   const w = await one('SELECT * FROM websites WHERE id = $1', [req.params.id]);
   if (!w) return res.status(404).json({ error: 'Website not found' });
   if (!assertClientAccess(req, w.client_id)) return res.status(403).json({ error: 'Access denied' });
   const { name, domain, status, visitors, revenue, growth, config, modules } = req.body || {};
+  // client admins edit identity/config/modules only — status and analytics are master-managed
+  const master = isMaster(req.user);
   const r = await q(
     `UPDATE websites SET name = $1, domain = $2, status = $3, visitors = $4, revenue = $5, growth = $6, config = $7, modules = $8
      WHERE id = $9 RETURNING *`,
-    [esc(name || w.name), esc(domain || w.domain), esc(status || w.status), int(visitors, w.visitors), int(revenue, w.revenue),
-     Number(growth ?? w.growth), JSON.stringify(config ?? arr(w.config, {})), JSON.stringify(modules ?? arr(w.modules, [])), w.id]);
+    [esc(name || w.name), esc(domain || w.domain), master ? esc(status || w.status) : w.status,
+     master ? int(visitors, w.visitors) : w.visitors, master ? int(revenue, w.revenue) : w.revenue,
+     master ? Number(growth ?? w.growth) : w.growth,
+     JSON.stringify(config ?? arr(w.config, {})), JSON.stringify(modules ?? arr(w.modules, [])), w.id]);
   await audit(req.user.id, w.client_id, 'WEBSITE_UPDATED', `${w.name} updated`, req.ip);
   res.json(fmt(r[0]));
 });
@@ -470,7 +525,7 @@ app.get('/api/websites/:id/activity', requireAuth, async (req, res) => {
      ORDER BY id DESC LIMIT 20`, [w.client_id, w.name]));
   res.json(rows);
 });
-app.delete('/api/websites/:id', requireAuth, async (req, res) => {
+app.delete('/api/websites/:id', requireAuth, requireRole('SUPER_ADMIN', 'VELCOR_STAFF', 'CLIENT_OWNER'), async (req, res) => {
   const w = await one('SELECT * FROM websites WHERE id = $1', [req.params.id]);
   if (!w) return res.status(404).json({ error: 'Website not found' });
   if (!assertClientAccess(req, w.client_id)) return res.status(403).json({ error: 'Access denied' });
@@ -489,8 +544,14 @@ app.get('/api/orders', requireAuth, requirePerm('orders:view'), async (req, res)
     if (req.query.status) { args.push(req.query.status); where.push(`o.status = $${args.length}`); }
     if (req.query.fulfillment) { args.push(req.query.fulfillment); where.push(`o.fulfillment = $${args.length}`); }
     if (req.query.q) { args.push(`%${String(req.query.q).toLowerCase()}%`); where.push(`(LOWER(o.ref) LIKE $${args.length} OR LOWER(o.customer_name) LIKE $${args.length})`); }
-    if (req.query.from) { args.push(req.query.from); where.push(`o.created_at >= $${args.length}::date`); }
-    if (req.query.to) { args.push(req.query.to); where.push(`o.created_at < ($${args.length}::date + interval '1 day')`); }
+    if (req.query.from) {
+      if (!validDate(req.query.from)) return res.status(400).json({ error: 'Invalid date — expected YYYY-MM-DD' });
+      args.push(req.query.from); where.push(`o.created_at >= $${args.length}::date`);
+    }
+    if (req.query.to) {
+      if (!validDate(req.query.to)) return res.status(400).json({ error: 'Invalid date — expected YYYY-MM-DD' });
+      args.push(req.query.to); where.push(`o.created_at < ($${args.length}::date + interval '1 day')`);
+    }
     const w = where.length ? 'WHERE ' + where.join(' AND ') : '';
     const total = (await one(`SELECT COUNT(*)::int AS c FROM orders o ${w}`, args)).c;
     const rows = fmtAll(await q(
@@ -499,7 +560,7 @@ app.get('/api/orders', requireAuth, requirePerm('orders:view'), async (req, res)
        FROM orders o LEFT JOIN clients c ON c.id = o.client_id
        ${w} ORDER BY o.id DESC LIMIT ${limit} OFFSET ${offset}`, args));
     res.json({ rows, total, page, limit });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { logErr(e); res.status(500).json({ error: emsg(e) }); }
 });
 app.get('/api/orders/:id', requireAuth, requirePerm('orders:view'), async (req, res) => {
   const o = await one('SELECT o.*, c.name AS client_name FROM orders o LEFT JOIN clients c ON c.id = o.client_id WHERE o.id = $1', [req.params.id]);
@@ -514,31 +575,42 @@ app.get('/api/orders/:id', requireAuth, requirePerm('orders:view'), async (req, 
 });
 app.post('/api/orders', requireAuth, requirePerm('orders:create'), async (req, res) => {
   try {
-    let { client_id, customer_name, customer_email, items, status, fulfillment, address, scheduled_for, customer_id } = req.body || {};
+    let { client_id, customer_name, customer_email, items, status, fulfillment, address, scheduled_for, customer_id, website_id } = req.body || {};
     if (isClient(req.user)) client_id = req.user.client_id;
     if (!client_id) return res.status(400).json({ error: 'client_id required' });
     if (!assertClientAccess(req, client_id)) return res.status(403).json({ error: 'Access denied' });
+    if (website_id) {
+      const w = await one('SELECT client_id FROM websites WHERE id = $1', [int(website_id)]);
+      if (!w || Number(w.client_id) !== Number(client_id)) return res.status(403).json({ error: 'Website does not belong to this client' });
+    }
     const cleanItems = (Array.isArray(items) ? items : []).filter(it => it && it.name).map(it => ({
       name: esc(it.name, 200), qty: Math.max(1, int(it.qty, 1)), price: Math.max(0, int(it.price, 0)), product_id: it.product_id ? int(it.product_id) : null
     }));
     if (!cleanItems.length && !customer_name) return res.status(400).json({ error: 'Customer name and at least one item required' });
     const total = cleanItems.reduce((s, it) => s + it.qty * it.price, 0);
-    const ref = 'EVT-' + String(7000 + Math.floor(Math.random() * 9999));
-    const o = (await q(
-      `INSERT INTO orders (client_id, ref, customer_name, customer_email, items, total, status, fulfillment, address, scheduled_for, customer_id)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING *`,
-      [Number(client_id), ref, esc(customer_name || 'Walk-in'), esc(customer_email || ''), JSON.stringify(cleanItems), total,
-       ORDER_STATUSES.includes(status) ? status : 'Pending', fulfillment === 'delivery' ? 'delivery' : 'pickup',
-       esc(address || ''), scheduled_for || null, customer_id ? int(customer_id) : null]))[0];
+    // collision-safe reference: timestamp + randomness, retried on the unlikely clash
+    let o = null;
+    for (let attempt = 0; attempt < 4 && !o; attempt++) {
+      const ref = 'EVT-' + Date.now().toString(36).toUpperCase() + String.fromCharCode(65 + Math.floor(Math.random() * 26)) + attempt;
+      try {
+        o = (await q(
+          `INSERT INTO orders (client_id, ref, customer_name, customer_email, items, total, status, fulfillment, address, scheduled_for, customer_id, website_id)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING *`,
+          [Number(client_id), ref, esc(customer_name || 'Walk-in'), esc(customer_email || ''), JSON.stringify(cleanItems), total,
+           ORDER_STATUSES.includes(status) ? status : 'Pending', fulfillment === 'delivery' ? 'delivery' : 'pickup',
+           esc(address || ''), scheduled_for || null, customer_id ? int(customer_id) : null, website_id ? int(website_id) : null]))[0];
+      } catch (e) { if (e.code !== '23505') throw e; }
+    }
+    if (!o) throw new Error('Could not allocate order reference');
     for (const it of cleanItems) {
       await q('INSERT INTO order_items (order_id, product_id, name, qty, price) VALUES ($1,$2,$3,$4,$5)',
         [o.id, it.product_id, it.name, it.qty, it.price]);
     }
     await q('INSERT INTO order_events (order_id, from_status, to_status, note, user_id) VALUES ($1,NULL,$2,$3,$4)',
       [o.id, o.status, 'Order placed', req.user.id]);
-    await audit(req.user.id, Number(client_id), 'ORDER_CREATED', `Order ${ref} created`, req.ip);
+    await audit(req.user.id, Number(client_id), 'ORDER_CREATED', `Order ${o.ref} created`, req.ip);
     res.status(201).json(fmt(o));
-  } catch (e) { res.status(400).json({ error: e.message }); }
+  } catch (e) { logErr(e); res.status(400).json({ error: rmsg(e) }); }
 });
 app.put('/api/orders/:id/status', requireAuth, requirePerm('orders:update'), async (req, res) => {
   const o = await one('SELECT * FROM orders WHERE id = $1', [req.params.id]);
@@ -605,13 +677,22 @@ app.delete('/api/categories/:id', requireAuth, requirePerm('products:delete'), a
 // ---------- PRODUCTS (with images, description, availability) ----------
 app.get('/api/products', requireAuth, requirePerm('products:view'), async (req, res) => {
   const cid = scopeClientId(req);
+  const paged = req.query.format === 'page';
+  const { page, limit, offset } = pageParams(req, 15);
   const where = []; const args = [];
   if (cid) { args.push(cid); where.push(`p.client_id = $${args.length}`); }
   if (req.query.category) { args.push(req.query.category); where.push(`p.category = $${args.length}`); }
   if (req.query.q) { args.push(`%${String(req.query.q).toLowerCase()}%`); where.push(`(LOWER(p.name) LIKE $${args.length} OR LOWER(p.sku) LIKE $${args.length})`); }
   const w = where.length ? 'WHERE ' + where.join(' AND ') : '';
+  if (paged) {
+    const total = (await one(`SELECT COUNT(*)::int AS c FROM products p ${w}`, args)).c;
+    const rows = fmtAll(await q(
+      `SELECT p.*, c.name AS client_name FROM products p LEFT JOIN clients c ON c.id = p.client_id ${w}
+       ORDER BY p.id DESC LIMIT ${limit} OFFSET ${offset}`, args));
+    return res.json({ rows, total, page, limit });
+  }
   const rows = fmtAll(await q(
-    `SELECT p.*, c.name AS client_name FROM products p LEFT JOIN clients c ON c.id = p.client_id ${w} ORDER BY p.id DESC`, args));
+    `SELECT p.*, c.name AS client_name FROM products p LEFT JOIN clients c ON c.id = p.client_id ${w} ORDER BY p.id DESC LIMIT 500`, args));
   res.json(rows);
 });
 app.post('/api/products', requireAuth, requirePerm('products:create'), async (req, res) => {
@@ -620,13 +701,25 @@ app.post('/api/products', requireAuth, requirePerm('products:create'), async (re
   if (isClient(req.user)) client_id = req.user.client_id;
   if (!client_id) return res.status(400).json({ error: 'client_id required' });
   if (!assertClientAccess(req, client_id)) return res.status(403).json({ error: 'Access denied' });
-  const r = await q(
-    `INSERT INTO products (client_id, name, sku, price, stock, category, status, description, image, available, category_id)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING *`,
-    [Number(client_id), esc(name), esc(sku), int(price), int(stock), esc(category || 'General'), esc(status || 'Active'),
-     esc(description || '', 2000), esc(image || '', 500), available !== false, category_id ? int(category_id) : null]);
+  let r;
+  try {
+    r = await q(
+      `INSERT INTO products (client_id, name, sku, price, stock, category, status, description, image, available, category_id)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING *`,
+      [Number(client_id), esc(name), esc(sku), int(price), int(stock), esc(category || 'General'), esc(status || 'Active'),
+       esc(description || '', 2000), esc(image || '', 500), available !== false, category_id ? int(category_id) : null]);
+  } catch (e) {
+    if (e.code === '23505') return res.status(400).json({ error: 'A product with this SKU already exists for this client' });
+    throw e;
+  }
   await audit(req.user.id, Number(client_id), 'PRODUCT_CREATED', `${name} created`, req.ip);
   res.status(201).json(fmt(r[0]));
+});
+app.get('/api/products/:id', requireAuth, requirePerm('products:view'), async (req, res) => {
+  const p = await one('SELECT * FROM products WHERE id = $1', [req.params.id]);
+  if (!p) return res.status(404).json({ error: 'Product not found' });
+  if (!assertClientAccess(req, p.client_id)) return res.status(403).json({ error: 'Access denied' });
+  res.json(fmt(p));
 });
 app.put('/api/products/:id', requireAuth, requirePerm('products:update'), async (req, res) => {
   const p = await one('SELECT * FROM products WHERE id = $1', [req.params.id]);
@@ -652,7 +745,7 @@ app.delete('/api/products/:id', requireAuth, requirePerm('products:delete'), asy
 });
 
 // ---------- IMAGE UPLOAD (real file write, served from /uploads) ----------
-const IMAGE_EXT = { 'image/png': '.png', 'image/jpeg': '.jpg', 'image/webp': '.webp', 'image/gif': '.gif', 'image/svg+xml': '.svg' };
+const IMAGE_EXT = { 'image/png': '.png', 'image/jpeg': '.jpg', 'image/webp': '.webp', 'image/gif': '.gif' }; // no SVG: executable markup
 app.post('/api/upload', requireAuth, async (req, res) => {
   try {
     const { data, filename } = req.body || {};
@@ -668,18 +761,27 @@ app.post('/api/upload', requireAuth, async (req, res) => {
     fs.writeFileSync(path.join(UPLOAD_DIR, name), buf);
     await audit(req.user.id, req.user.client_id, 'FILE_UPLOADED', `Image ${filename || name} uploaded`, req.ip);
     res.status(201).json({ url: '/uploads/' + name, size: buf.length });
-  } catch (e) { res.status(500).json({ error: e.message }); }
+  } catch (e) { logErr(e); res.status(500).json({ error: emsg(e) }); }
 });
 
 // ---------- CUSTOMERS (profiles + order history) ----------
 app.get('/api/customers', requireAuth, requirePerm('customers:view'), async (req, res) => {
   const cid = scopeClientId(req);
+  const paged = req.query.format === 'page';
+  const { page, limit, offset } = pageParams(req, 15);
   const where = []; const args = [];
   if (cid) { args.push(cid); where.push(`cu.client_id = $${args.length}`); }
   if (req.query.q) { args.push(`%${String(req.query.q).toLowerCase()}%`); where.push(`(LOWER(cu.name) LIKE $${args.length} OR LOWER(cu.email) LIKE $${args.length} OR LOWER(cu.phone) LIKE $${args.length})`); }
   const w = where.length ? 'WHERE ' + where.join(' AND ') : '';
+  if (paged) {
+    const total = (await one(`SELECT COUNT(*)::int AS c FROM customers cu ${w}`, args)).c;
+    const rows = fmtAll(await q(
+      `SELECT cu.*, c.name AS client_name FROM customers cu LEFT JOIN clients c ON c.id = cu.client_id ${w}
+       ORDER BY cu.id DESC LIMIT ${limit} OFFSET ${offset}`, args));
+    return res.json({ rows, total, page, limit });
+  }
   const rows = fmtAll(await q(
-    `SELECT cu.*, c.name AS client_name FROM customers cu LEFT JOIN clients c ON c.id = cu.client_id ${w} ORDER BY cu.id DESC`, args));
+    `SELECT cu.*, c.name AS client_name FROM customers cu LEFT JOIN clients c ON c.id = cu.client_id ${w} ORDER BY cu.id DESC LIMIT 500`, args));
   res.json(rows);
 });
 app.get('/api/customers/:id', requireAuth, requirePerm('customers:view'), async (req, res) => {
@@ -698,6 +800,8 @@ app.post('/api/customers', requireAuth, requirePerm('customers:update'), async (
   if (isClient(req.user)) client_id = req.user.client_id;
   if (!client_id) return res.status(400).json({ error: 'client_id required' });
   if (!assertClientAccess(req, client_id)) return res.status(403).json({ error: 'Access denied' });
+  const existing = await one('SELECT id FROM customers WHERE client_id = $1 AND LOWER(email) = $2', [Number(client_id), email.toLowerCase()]);
+  if (existing) return res.status(400).json({ error: 'A customer with this email already exists' });
   const r = await q('INSERT INTO customers (client_id, name, email, phone) VALUES ($1,$2,$3,$4) RETURNING *',
     [Number(client_id), esc(name), email.toLowerCase(), esc(phone || '')]);
   await audit(req.user.id, Number(client_id), 'CUSTOMER_CREATED', `${name} added`, req.ip);
@@ -708,8 +812,14 @@ app.put('/api/customers/:id', requireAuth, requirePerm('customers:update'), asyn
   if (!cu) return res.status(404).json({ error: 'Customer not found' });
   if (!assertClientAccess(req, cu.client_id)) return res.status(403).json({ error: 'Access denied' });
   const { name, email, phone } = req.body || {};
+  const nextEmail = (email || cu.email).toLowerCase();
+  if (!validEmail(nextEmail)) return res.status(400).json({ error: 'Valid email required' });
+  if (nextEmail !== cu.email) {
+    const dup = await one('SELECT id FROM customers WHERE client_id = $1 AND LOWER(email) = $2 AND id <> $3', [cu.client_id, nextEmail, cu.id]);
+    if (dup) return res.status(400).json({ error: 'A customer with this email already exists' });
+  }
   const r = await q('UPDATE customers SET name = $1, email = $2, phone = $3 WHERE id = $4 RETURNING *',
-    [esc(name || cu.name), email || cu.email, esc(phone ?? cu.phone), cu.id]);
+    [esc(name || cu.name), nextEmail, esc(phone ?? cu.phone), cu.id]);
   await audit(req.user.id, cu.client_id, 'CUSTOMER_UPDATED', `${cu.name} updated`, req.ip);
   res.json(fmt(r[0]));
 });
@@ -725,15 +835,22 @@ app.delete('/api/customers/:id', requireAuth, requirePerm('customers:update'), a
 // ---------- PAYMENTS (manual records only — no gateway simulation) ----------
 app.get('/api/payments', requireAuth, requirePerm('payments:view'), async (req, res) => {
   const cid = scopeClientId(req);
+  const paged = req.query.format === 'page';
+  const { page, limit, offset } = pageParams(req, 15);
   const where = []; const args = [];
   if (cid) { args.push(cid); where.push(`p.client_id = $${args.length}`); }
   if (req.query.status) { args.push(req.query.status); where.push(`p.status = $${args.length}`); }
   if (req.query.refund_status) { args.push(req.query.refund_status); where.push(`p.refund_status = $${args.length}`); }
   const w = where.length ? 'WHERE ' + where.join(' AND ') : '';
+  const FROM = `FROM payments p LEFT JOIN clients c ON c.id = p.client_id LEFT JOIN orders o ON o.id = p.order_id ${w}`;
+  if (paged) {
+    const total = (await one(`SELECT COUNT(*)::int AS c ${FROM}`, args)).c;
+    const rows = fmtAll(await q(
+      `SELECT p.*, c.name AS client_name, o.ref AS order_ref ${FROM} ORDER BY p.id DESC LIMIT ${limit} OFFSET ${offset}`, args));
+    return res.json({ rows, total, page, limit });
+  }
   const rows = fmtAll(await q(
-    `SELECT p.*, c.name AS client_name, o.ref AS order_ref FROM payments p
-     LEFT JOIN clients c ON c.id = p.client_id LEFT JOIN orders o ON o.id = p.order_id
-     ${w} ORDER BY p.id DESC`, args));
+    `SELECT p.*, c.name AS client_name, o.ref AS order_ref ${FROM} ORDER BY p.id DESC LIMIT 500`, args));
   res.json(rows);
 });
 app.post('/api/payments', requireAuth, requirePerm('payments:update'), async (req, res) => {
@@ -750,6 +867,12 @@ app.post('/api/payments', requireAuth, requirePerm('payments:update'), async (re
      ['none','requested','refunded'].includes(refund_status) ? refund_status : 'none']);
   await audit(req.user.id, Number(client_id), 'PAYMENT_RECORDED', `KSh ${Number(amount).toLocaleString()} recorded`, req.ip);
   res.status(201).json(fmt(r[0]));
+});
+app.get('/api/payments/:id', requireAuth, requirePerm('payments:view'), async (req, res) => {
+  const p = await one('SELECT p.*, o.ref AS order_ref FROM payments p LEFT JOIN orders o ON o.id = p.order_id WHERE p.id = $1', [req.params.id]);
+  if (!p) return res.status(404).json({ error: 'Payment not found' });
+  if (!assertClientAccess(req, p.client_id)) return res.status(403).json({ error: 'Access denied' });
+  res.json(fmt(p));
 });
 app.put('/api/payments/:id/refund', requireAuth, requirePerm('payments:update'), async (req, res) => {
   const p = await one('SELECT * FROM payments WHERE id = $1', [req.params.id]);
@@ -774,7 +897,7 @@ app.get('/api/bookings', requireAuth, requirePerm('bookings:view'), async (req, 
      ${w} ORDER BY b.scheduled_at`, args));
   res.json(rows);
 });
-app.post('/api/bookings', requireAuth, async (req, res) => {
+app.post('/api/bookings', requireAuth, requirePerm('bookings:update'), async (req, res) => {
   let { client_id, customer_name, customer_contact, service, scheduled_at, notes } = req.body || {};
   if (isClient(req.user)) client_id = req.user.client_id;
   if (!client_id || !customer_name || !service || !scheduled_at) return res.status(400).json({ error: 'client_id, customer, service and date required' });
@@ -786,7 +909,13 @@ app.post('/api/bookings', requireAuth, async (req, res) => {
   await audit(req.user.id, Number(client_id), 'BOOKING_CREATED', `${service} booking for ${customer_name}`, req.ip);
   res.status(201).json(fmt(r[0]));
 });
-app.put('/api/bookings/:id', requireAuth, async (req, res) => {
+app.get('/api/bookings/:id', requireAuth, requirePerm('bookings:view'), async (req, res) => {
+  const b = await one('SELECT * FROM bookings WHERE id = $1', [req.params.id]);
+  if (!b) return res.status(404).json({ error: 'Booking not found' });
+  if (!assertClientAccess(req, b.client_id)) return res.status(403).json({ error: 'Access denied' });
+  res.json(fmt(b));
+});
+app.put('/api/bookings/:id', requireAuth, requirePerm('bookings:update'), async (req, res) => {
   const b = await one('SELECT * FROM bookings WHERE id = $1', [req.params.id]);
   if (!b) return res.status(404).json({ error: 'Booking not found' });
   if (!assertClientAccess(req, b.client_id)) return res.status(403).json({ error: 'Access denied' });
@@ -800,7 +929,7 @@ app.put('/api/bookings/:id', requireAuth, async (req, res) => {
   await audit(req.user.id, b.client_id, 'BOOKING_UPDATED', `Booking #${b.id} → ${status || b.status}`, req.ip);
   res.json(fmt(r[0]));
 });
-app.delete('/api/bookings/:id', requireAuth, async (req, res) => {
+app.delete('/api/bookings/:id', requireAuth, requirePerm('bookings:update'), async (req, res) => {
   const b = await one('SELECT * FROM bookings WHERE id = $1', [req.params.id]);
   if (!b) return res.status(404).json({ error: 'Booking not found' });
   if (!assertClientAccess(req, b.client_id)) return res.status(403).json({ error: 'Access denied' });
@@ -819,20 +948,34 @@ app.get('/api/staff', requireAuth, requireRole('SUPER_ADMIN','VELCOR_STAFF','CLI
   else rows = await q('SELECT * FROM users ORDER BY id DESC');
   res.json(rows.map(safeUser));
 });
+app.get('/api/staff/:id', requireAuth, requireRole('SUPER_ADMIN','VELCOR_STAFF','CLIENT_OWNER'), async (req, res) => {
+  const u = await one('SELECT * FROM users WHERE id = $1', [req.params.id]);
+  if (!u) return res.status(404).json({ error: 'User not found' });
+  if (isClient(req.user) && u.client_id !== req.user.client_id) return res.status(403).json({ error: 'Access denied' });
+  res.json(safeUser(u));
+});
 app.post('/api/staff', requireAuth, requireRole('SUPER_ADMIN','CLIENT_OWNER'), async (req, res) => {
   try {
     let { email, password, name, role, client_id, permissions } = req.body || {};
     if (!validEmail(email) || !password || password.length < 8 || !name) return res.status(400).json({ error: 'Name, valid email and password (min 8) required' });
-    if (isClient(req.user)) { role = 'CLIENT_STAFF'; client_id = req.user.client_id; }
+    if (isClient(req.user)) {
+      // client admins can only create accounts inside their own client, client roles only
+      client_id = req.user.client_id;
+      if (role && !['CLIENT_OWNER', 'CLIENT_STAFF'].includes(role)) return res.status(403).json({ error: 'Client accounts can only be created with client roles' });
+      role = role || 'CLIENT_STAFF';
+    }
     if (!role) return res.status(400).json({ error: 'Role required' });
     if (!ROLE_CATALOG.find(r => r.role === role)) return res.status(400).json({ error: 'Invalid role' });
     if (role.startsWith('CLIENT') && !client_id) return res.status(400).json({ error: 'client_id required for client roles' });
+    const cleanPerms = (Array.isArray(permissions) ? permissions : [])
+      .filter(p => PERMISSION_CATALOG.includes(p) || p === '*')
+      .filter(p => !(isClient(req.user) && p === '*')); // client admins cannot grant wildcard
     const r = await q('INSERT INTO users (email, password_hash, name, role, client_id, permissions) VALUES ($1,$2,$3,$4,$5,$6) RETURNING *',
       [email.toLowerCase(), bcrypt.hashSync(password, 10), esc(name), role, client_id ? Number(client_id) : null,
-       JSON.stringify((Array.isArray(permissions) ? permissions : []).filter(p => PERMISSION_CATALOG.includes(p) || p === '*'))]);
+       JSON.stringify(cleanPerms)]);
     await audit(req.user.id, client_id ? Number(client_id) : null, 'STAFF_CREATED', `${name} (${role}) created`, req.ip);
     res.status(201).json(safeUser(r[0]));
-  } catch (e) { res.status(400).json({ error: e.message }); }
+  } catch (e) { logErr(e); res.status(400).json({ error: rmsg(e) }); }
 });
 app.put('/api/staff/:id', requireAuth, requireRole('SUPER_ADMIN','CLIENT_OWNER'), async (req, res) => {
   const u = await one('SELECT * FROM users WHERE id = $1', [req.params.id]);
@@ -840,11 +983,20 @@ app.put('/api/staff/:id', requireAuth, requireRole('SUPER_ADMIN','CLIENT_OWNER')
   if (isClient(req.user) && u.client_id !== req.user.client_id) return res.status(403).json({ error: 'Access denied' });
   if (u.id === req.user.id) return res.status(400).json({ error: 'Cannot edit your own account here' });
   const { name, role, permissions, is_active } = req.body || {};
+  let nextRole = role || u.role;
+  if (isClient(req.user)) {
+    // PRIVILEGE ESCALATION GUARD: client admins can never assign platform roles
+    if (role && !['CLIENT_OWNER', 'CLIENT_STAFF'].includes(role)) return res.status(403).json({ error: 'Insufficient permissions to assign this role' });
+    if (!['CLIENT_OWNER', 'CLIENT_STAFF'].includes(nextRole)) nextRole = u.role;
+  } else if (!ROLE_CATALOG.find(r => r.role === nextRole)) {
+    return res.status(400).json({ error: 'Invalid role' });
+  }
+  let nextPerms = permissions !== undefined ? (Array.isArray(permissions) ? permissions : []) : arr(u.permissions, []);
+  nextPerms = nextPerms.filter(p => PERMISSION_CATALOG.includes(p) || p === '*');
+  if (isClient(req.user)) nextPerms = nextPerms.filter(p => p !== '*'); // no wildcard grants from client admins
   const r = await q('UPDATE users SET name = $1, role = $2, permissions = $3, is_active = $4 WHERE id = $5 RETURNING *',
-    [esc(name || u.name), role || u.role,
-     JSON.stringify((permissions !== undefined ? (Array.isArray(permissions) ? permissions : []) : arr(u.permissions, [])).filter(p => PERMISSION_CATALOG.includes(p) || p === '*')),
-     is_active === undefined ? u.is_active : !!is_active, u.id]);
-  await audit(req.user.id, u.client_id, 'STAFF_UPDATED', `${u.name} updated`, req.ip);
+    [esc(name || u.name), nextRole, JSON.stringify(nextPerms), is_active === undefined ? u.is_active : !!is_active, u.id]);
+  await audit(req.user.id, u.client_id, 'STAFF_UPDATED', `${u.name} updated${role && role !== u.role ? ` (role ${u.role} → ${nextRole})` : ''}`, req.ip);
   res.json(safeUser(r[0]));
 });
 app.delete('/api/staff/:id', requireAuth, requireRole('SUPER_ADMIN','CLIENT_OWNER'), async (req, res) => {
@@ -907,6 +1059,29 @@ app.get('/api/system/health', requireAuth, requireRole('SUPER_ADMIN','VELCOR_STA
     });
   } catch (e) { res.status(500).json({ db: 'error', error: e.message }); }
 });
+// Online database backup (PGlite consistent data-directory snapshot) + listing
+const BACKUP_DIR = path.join(__dirname, 'backups');
+app.post('/api/system/backup', requireAuth, requireRole('SUPER_ADMIN'), async (req, res) => {
+  try {
+    fs.mkdirSync(BACKUP_DIR, { recursive: true });
+    const buf = await backupDataDir();
+    const name = `velcor-${new Date().toISOString().replace(/[:.]/g, '-')}.tar.gz`;
+    fs.writeFileSync(path.join(BACKUP_DIR, name), buf);
+    await audit(req.user.id, null, 'DB_BACKUP', `Backup created (${(buf.length / 1024 / 1024).toFixed(1)} MB)`, req.ip);
+    res.status(201).json({ ok: true, name, size: buf.length });
+  } catch (e) { logErr(e); res.status(500).json({ error: emsg(e) }); }
+});
+app.get('/api/system/backups', requireAuth, requireRole('SUPER_ADMIN'), async (req, res) => {
+  try {
+    fs.mkdirSync(BACKUP_DIR, { recursive: true });
+    const files = fs.readdirSync(BACKUP_DIR).filter(f => f.endsWith('.tar.gz')).map(f => {
+      const st = fs.statSync(path.join(BACKUP_DIR, f));
+      return { name: f, size: st.size, created_at: fmt({ d: st.mtime }).d };
+    }).sort((a, b) => b.name.localeCompare(a.name));
+    res.json(files);
+  } catch (e) { res.status(500).json({ error: emsg(e) }); }
+});
+
 app.get('/api/notifications', requireAuth, async (req, res) => {
   const rows = fmtAll(await q('SELECT * FROM notifications WHERE user_id = $1 ORDER BY id DESC LIMIT 30', [req.user.id]));
   res.json(rows);
@@ -932,6 +1107,9 @@ app.put('/api/settings', requireAuth, requireRole('SUPER_ADMIN'), async (req, re
   if (maintenance_mode !== undefined) await setSetting('maintenance_mode', maintenance_mode);
   if (session_hours !== undefined) await setSetting('session_hours', session_hours);
   if (payment_gateway !== undefined) await setSetting('payment_gateway', payment_gateway);
+  if (maintenance_mode !== undefined) maintCache = { value: maintenance_mode, at: Date.now() }; // apply immediately
+  if (session_hours !== undefined) { const h = Number(session_hours); if (!Number.isFinite(h) || h < 1 || h > 72) return res.status(400).json({ error: 'Session hours must be between 1 and 72' }); }
+  if (support_email !== undefined && support_email && !validEmail(support_email)) return res.status(400).json({ error: 'Valid support email required' });
   await audit(req.user.id, null, 'SETTINGS_UPDATED', 'System settings updated', req.ip);
   res.json({ ok: true });
 });
@@ -959,9 +1137,11 @@ app.get('/api/search', requireAuth, async (req, res) => {
 });
 
 // ---------- ANALYTICS (real aggregates, date filtering, CSV export) ----------
+const validDate = (d) => /^\d{4}-\d{2}-\d{2}$/.test(String(d || ''));
 function dateRange(req) {
   const from = req.query.from || null;
   const to = req.query.to || null;
+  if ((from && !validDate(from)) || (to && !validDate(to))) return { bad: true, where: [], args: [], w: '' };
   const where = []; const args = [];
   if (from) { args.push(from); where.push(`o.created_at >= $${args.length}::date`); }
   if (to) { args.push(to); where.push(`o.created_at < ($${args.length}::date + interval '1 day')`); }
@@ -969,7 +1149,8 @@ function dateRange(req) {
 }
 app.get('/api/analytics/sales', requireAuth, requirePerm('reports:view'), async (req, res) => {
   const cid = scopeClientId(req);
-  const { where, args, w } = dateRange(req);
+  const dr = dateRange(req); if (dr.bad) return res.status(400).json({ error: 'Invalid date — expected YYYY-MM-DD' });
+  const { where, args, w } = dr;
   const cond = [...where]; const par = [...args];
   if (cid) { par.push(cid); cond.push(`o.client_id = $${par.length}`); }
   const wc = cond.length ? 'WHERE ' + cond.join(' AND ') : '';
@@ -987,7 +1168,8 @@ app.get('/api/analytics/sales', requireAuth, requirePerm('reports:view'), async 
 });
 app.get('/api/analytics/orders', requireAuth, requirePerm('reports:view'), async (req, res) => {
   const cid = scopeClientId(req);
-  const { where, args } = dateRange(req);
+  const dr = dateRange(req); if (dr.bad) return res.status(400).json({ error: 'Invalid date — expected YYYY-MM-DD' });
+  const { where, args } = dr;
   const cond = [...where]; const par = [...args];
   if (cid) { par.push(cid); cond.push(`o.client_id = $${par.length}`); }
   const wc = cond.length ? 'WHERE ' + cond.join(' AND ') : '';
@@ -1022,7 +1204,8 @@ app.get('/api/analytics/export', requireAuth, requirePerm('reports:view'), async
   let rows; let header;
   if (report === 'orders') {
     const cid = scopeClientId(req);
-    const { where, args } = dateRange(req);
+    const dr = dateRange(req); if (dr.bad) return res.status(400).json({ error: 'Invalid date — expected YYYY-MM-DD' });
+    const { where, args } = dr;
     const cond = [...where]; const par = [...args];
     if (cid) { par.push(cid); cond.push(`o.client_id = $${par.length}`); }
     const wc = cond.length ? 'WHERE ' + cond.join(' AND ') : '';
@@ -1039,7 +1222,8 @@ app.get('/api/analytics/export', requireAuth, requirePerm('reports:view'), async
     header = ['name','email','phone','orders_count','total_spent'];
   } else {
     const cid = scopeClientId(req);
-    const { where, args } = dateRange(req);
+    const dr = dateRange(req); if (dr.bad) return res.status(400).json({ error: 'Invalid date — expected YYYY-MM-DD' });
+    const { where, args } = dr;
     const cond = [...where]; const par = [...args];
     if (cid) { par.push(cid); cond.push(`o.client_id = $${par.length}`); }
     const wc = cond.length ? 'WHERE ' + cond.join(' AND ') : '';
@@ -1061,7 +1245,12 @@ app.get('/api/analytics/export', requireAuth, requirePerm('reports:view'), async
 });
 
 // ---------- misc ----------
-app.get('/api/health', (req, res) => res.json({ ok: true, service: 'VELCOR Admin API', time: new Date().toISOString() }));
+app.get('/api/health', async (req, res) => {
+  try {
+    await one('SELECT 1 AS ok');
+    res.json({ ok: true, db: 'ok', service: 'VELCOR Admin API', time: new Date().toISOString(), uptime_seconds: Math.round((Date.now() - STARTED) / 1000) });
+  } catch (e) { res.status(503).json({ ok: false, db: 'error', error: emsg(e) }); }
+});
 
 // ---------- error handling ----------
 app.use('/api', (req, res) => res.status(404).json({ error: 'Not found' }));
@@ -1077,9 +1266,43 @@ app.use((err, req, res, next) => {
 
 // ---------- bootstrap ----------
 const applied = await migrate();
-const seedResult = await seed();
-app.listen(PORT, '0.0.0.0', () => {
-  console.log(`VELCOR API (PostgreSQL) listening on :${PORT}`);
+await cleanupMetrics();
+setInterval(() => cleanupMetrics(), 24 * 60 * 60 * 1000).unref();
+
+// Demo data is a development-only convenience. Production starts empty (or with
+// SEED_DEMO=1 explicitly) and provisions a super admin on first boot.
+let seedResult = { seeded: false };
+if (!isProd || process.env.SEED_DEMO === '1') {
+  seedResult = await seed();
+} else {
+  const users = await one('SELECT COUNT(*)::int AS c FROM users');
+  if (users.c === 0) {
+    const email = (process.env.ADMIN_EMAIL || 'admin@velcor.com').toLowerCase();
+    const pw = process.env.ADMIN_PASSWORD || crypto.randomBytes(15).toString('base64url');
+    await q('INSERT INTO users (email, password_hash, name, role, permissions) VALUES ($1,$2,$3,\'SUPER_ADMIN\',\'["*"]\')',
+      [email, bcrypt.hashSync(pw, 10), 'VELCOR Administrator']);
+    console.log('------------------------------------------------------------');
+    console.log(`SUPER_ADMIN created: ${email}`);
+    console.log(`Password: ${pw}`);
+    console.log('Record it now — this password is shown only once.');
+    console.log('------------------------------------------------------------');
+  }
+}
+
+const server = app.listen(PORT, '0.0.0.0', () => {
+  console.log(`VELCOR API (PostgreSQL) listening on :${PORT} [${isProd ? 'production' : 'development'}]`);
   if (applied.length) console.log(`Migrations applied: ${applied.join(', ')}`);
   if (seedResult.seeded) console.log('Development seed data loaded (12 demo clients).');
 });
+
+// Graceful shutdown: finish in-flight requests, close the database cleanly.
+for (const sig of ['SIGTERM', 'SIGINT']) {
+  process.on(sig, () => {
+    console.log(`\n${sig} received — shutting down gracefully…`);
+    server.close(async () => {
+      try { await db.close(); } catch {}
+      process.exit(0);
+    });
+    setTimeout(() => process.exit(0), 5000).unref();
+  });
+}

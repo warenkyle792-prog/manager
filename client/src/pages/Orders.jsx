@@ -1,11 +1,12 @@
-import { useEffect, useState } from 'react';
-import { Plus, Trash2, X, Eye, Search, RotateCcw, PackageCheck, Bike, Store } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { useLocation } from 'react-router-dom';
+import { Plus, Trash2, X, Eye, Search, RotateCcw, PackageCheck, Bike, Store, Pencil } from 'lucide-react';
 import { get, post, put, del, fmtKSh } from '../api';
 import { useAuth } from '../AuthContext';
 import { Spinner, ErrorBox, Empty, StatusPill, ConfirmDialog, Pagination, Tabs, Toast } from '../components/ui';
 
 const STATUSES = ['Pending','Confirmed','Processing','Ready for Pickup','Out for Delivery','Completed','Cancelled'];
-const emptyForm = { client_id: '', customer_name: '', customer_email: '', fulfillment: 'pickup', address: '', scheduled_for: '', items: [{ name: '', qty: 1, price: '' }] };
+const emptyForm = { client_id: '', customer_name: '', customer_email: '', fulfillment: 'pickup', address: '', scheduled_for: '', website_id: '', items: [{ name: '', qty: 1, price: '' }] };
 
 export default function Orders() {
   const { isMaster, can } = useAuth();
@@ -13,7 +14,7 @@ export default function Orders() {
   const [page, setPage] = useState(1);
   const [statusFilter, setStatusFilter] = useState('');
   const [fulfillment, setFulfillment] = useState('');
-  const [q, setQ] = useState('');
+  const [q, setQ] = useState(() => new URLSearchParams(window.location.search).get('q') || '');
   const [clients, setClients] = useState([]);
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState('');
@@ -22,6 +23,10 @@ export default function Orders() {
   const [form, setForm] = useState(emptyForm);
   const [detail, setDetail] = useState(null);
   const [confirm, setConfirm] = useState(null);
+  const [edit, setEdit] = useState(null); // edit form for PUT /api/orders/:id
+  const [websites, setWebsites] = useState([]);
+  const loc = useLocation();
+  const firstQ = useRef(true);
 
   const load = () => {
     setLoading(true); setErr('');
@@ -32,11 +37,36 @@ export default function Orders() {
     get(`/api/orders?${params}`).then(setData).catch(e => setErr(e.message)).finally(() => setLoading(false));
   };
   useEffect(load, [page, statusFilter, fulfillment]);
-  useEffect(() => { const t = setTimeout(() => { setPage(1); if (q !== undefined) load(); }, 350); return () => clearTimeout(t); }, [q]);
+  // debounce search; skip the initial mount (the [page] effect already loaded once)
+  useEffect(() => {
+    if (firstQ.current) { firstQ.current = false; return; }
+    const t = setTimeout(() => { setPage(1); load(); }, 350);
+    return () => clearTimeout(t);
+  }, [q]);
+  // accept ?q= from global search
+  useEffect(() => {
+    const uq = new URLSearchParams(loc.search).get('q') || '';
+    if (uq && uq !== q) setQ(uq);
+  }, [loc.search]);
+  useEffect(() => { get('/api/websites').then(setWebsites).catch(() => {}); }, []);
   useEffect(() => { if (isMaster) get('/api/clients').then(setClients).catch(() => {}); }, [isMaster]);
   useEffect(() => { if (toast) { const t = setTimeout(() => setToast(''), 3000); return () => clearTimeout(t); } }, [toast]);
 
   const openDetail = (id) => { get(`/api/orders/${id}`).then(setDetail).catch(e => setErr(e.message)); };
+  const openEdit = (o) => setEdit({
+    id: o.id, fulfillment: o.fulfillment, address: o.address || '', customer_name: o.customer_name,
+    customer_email: o.customer_email || '', scheduled_for: o.scheduled_for || '',
+  });
+  const saveEdit = async (e) => {
+    e.preventDefault(); setErr('');
+    try {
+      await put(`/api/orders/${edit.id}`, {
+        fulfillment: edit.fulfillment, address: edit.address, customer_name: edit.customer_name,
+        customer_email: edit.customer_email, scheduled_for: edit.scheduled_for || null,
+      });
+      setToast('Order updated'); setEdit(null); load(); if (detail?.id === edit.id) openDetail(edit.id);
+    } catch (ex) { setErr(ex.message); }
+  };
   const updateStatus = async (id, s) => {
     try { await put(`/api/orders/${id}/status`, { status: s }); setToast(`Order → ${s}`); load(); if (detail?.id === id) openDetail(id); }
     catch (e) { setErr(e.message); }
@@ -53,6 +83,7 @@ export default function Orders() {
     try {
       const payload = { ...form, items: form.items.filter(it => it.name) };
       if (payload.client_id) payload.client_id = Number(payload.client_id);
+      if (payload.website_id) payload.website_id = Number(payload.website_id); else delete payload.website_id;
       if (!payload.customer_name) payload.customer_name = 'Walk-in';
       await post('/api/orders', payload);
       setOpen(false); setForm(emptyForm); setToast('Order created'); load();
@@ -118,6 +149,34 @@ export default function Orders() {
       </div>
       <Pagination page={data.page} limit={data.limit} total={data.total} onPage={setPage}/>
 
+      {/* edit modal (fulfilment / schedule / customer details) */}
+      {edit && (
+        <div className="modal-back" onClick={() => setEdit(null)}>
+          <div className="modal" style={{ maxWidth: 560 }} onClick={e => e.stopPropagation()}>
+            <div style={{ display: 'flex', justifyContent: 'space-between' }}><h3>Edit Order #{edit.id}</h3><button className="btn btn-sm" onClick={() => setEdit(null)}><X size={15}/></button></div>
+            <form onSubmit={saveEdit}>
+              <div className="form-grid">
+                <div className="field"><label>Customer name *</label><input className="input" required value={edit.customer_name} onChange={e => setEdit({ ...edit, customer_name: e.target.value })}/></div>
+                <div className="field"><label>Customer email</label><input className="input" type="email" value={edit.customer_email} onChange={e => setEdit({ ...edit, customer_email: e.target.value })}/></div>
+                <div className="field"><label>Fulfilment</label>
+                  <select className="input" value={edit.fulfillment} onChange={e => setEdit({ ...edit, fulfillment: e.target.value })}>
+                    <option value="pickup">Pickup</option><option value="delivery">Delivery</option>
+                  </select>
+                </div>
+                <div className="field"><label>Schedule</label><input className="input" type="datetime-local" value={edit.scheduled_for ? String(edit.scheduled_for).replace(' ', 'T').slice(0, 16) : ''} onChange={e => setEdit({ ...edit, scheduled_for: e.target.value ? new Date(e.target.value).toISOString() : '' })}/></div>
+                {edit.fulfillment === 'delivery' && (
+                  <div className="field full"><label>Delivery address</label><input className="input" value={edit.address} onChange={e => setEdit({ ...edit, address: e.target.value })} placeholder="Street, City"/></div>
+                )}
+              </div>
+              <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end', marginTop: 16 }}>
+                <button type="button" className="btn" onClick={() => setEdit(null)}>Cancel</button>
+                <button className="btn btn-gold">Save Changes</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
       {/* create modal */}
       {open && (
         <div className="modal-back" onClick={() => setOpen(false)}>
@@ -134,6 +193,14 @@ export default function Orders() {
                 )}
                 <div className="field"><label>Customer name *</label><input className="input" required value={form.customer_name} onChange={e => setForm({ ...form, customer_name: e.target.value })}/></div>
                 <div className="field"><label>Customer email</label><input className="input" type="email" value={form.customer_email} onChange={e => setForm({ ...form, customer_email: e.target.value })}/></div>
+                {websites.length > 1 && (
+                  <div className="field"><label>Website</label>
+                    <select className="input" value={form.website_id} onChange={e => setForm({ ...form, website_id: e.target.value })}>
+                      <option value="">Auto (first website)</option>
+                      {websites.map(w => <option key={w.id} value={w.id}>{w.name}</option>)}
+                    </select>
+                  </div>
+                )}
                 <div className="field"><label>Fulfilment</label>
                   <select className="input" value={form.fulfillment} onChange={e => setForm({ ...form, fulfillment: e.target.value })}>
                     <option value="pickup">Pickup</option><option value="delivery">Delivery</option>
@@ -214,6 +281,7 @@ export default function Orders() {
 
             {can('orders:update') && (
               <div style={{ display: 'flex', gap: 8, marginTop: 16, flexWrap: 'wrap' }}>
+                <button className="btn btn-sm" onClick={() => { openEdit(detail); }}><Pencil size={13}/> Edit order</button>
                 {STATUSES.filter(s => s !== detail.status && s !== 'Cancelled' && s !== 'Completed').map(s => (
                   <button key={s} className="btn btn-sm" onClick={() => updateStatus(detail.id, s)}>
                     {s === 'Ready for Pickup' ? <PackageCheck size={13}/> : s === 'Out for Delivery' ? <Bike size={13}/> : s === 'Confirmed' ? <Store size={13}/> : <RotateCcw size={13}/>} {s}

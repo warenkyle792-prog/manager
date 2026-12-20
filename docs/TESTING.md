@@ -1,57 +1,38 @@
-# VELCOR Testing — strategy & results
+# VELCOR Testing
 
-Two automated suites plus a manual E2E pass. Last run: **2026-12-20**.
+## Suites
 
-## 1. API integration suite — `npm test` → **32/32 pass**
+| Command | What it covers | Count |
+|---|---|---|
+| `npm test` | All server suites below | **64** |
+| `node --test server/tests/api.test.js` | REST contract on a spawned server + temp DB: auth, CRUD for every resource, validation, tenant scoping, rate limiting, metrics, audit, pagination, product FK, backup/restore, password rotation | 32 |
+| `node --test server/tests/security.test.js` | **Adversarial suite** (Phase 2): IDOR matrix (reads/writes/lists × foreign resources), escalation attempts (role/wildcard/client-create/staff), mass assignment, SQL injection probes, CSRF (missing + wrong token), JWT forgery (wrong secret, `alg:none`), session revocation via password change, upload abuse (SVG/HTML/EXE/fake-header/oversize), maintenance mode, login lockout | 18 |
+| `node --test server/tests/acceptance.test.js` | The 12 project acceptance checks (AC1–AC12) + production-config behaviour (weak-secret refusal, empty-prod boot with one-time admin, Secure cookies) | 14 |
+| `npm --prefix client test` | jsdom smoke: login screen, dashboard render, **every route renders without crashing** (incl. lazy chunks) | 3 |
+| `npm run build` | Production bundle compiles (catches JSX/syntax regressions) | — |
+| `npm run db:verify` | Schema audit: FKs + delete rules, duplicate keys, logical orphans, NULL tenant columns, CHECK constraints, hot-path indexes, migration history | — |
 
-`server/tests/api.test.js` spawns the real server on port **3999** with a
-throwaway PostgreSQL database (`DB_PATH` → temp dir), waits for `/api/health`,
-then runs the suite and tears everything down.
+Each server suite **spawns its own API on a dedicated port** (api `:3999`,
+security `:3997`, acceptance `:3995`) against a **temp PGlite directory** —
+they never touch the development database and can run in parallel with a
+live dev server.
 
-| Area | Cases |
-|---|---|
-| Auth | admin login, wrong password 401, unauthenticated 401, forgot → reset → login with new password |
-| Session/CSRF | session cookie issued; mutation without `x-csrf-token` → 403 |
-| RBAC | CLIENT_STAFF can `GET /orders` but `POST /orders` → 403 and `GET /customers` → 403 (no permission) |
-| Tenant isolation | owner list = 1 own client; `GET /clients/{other}` → 403; owner orders all `client_id=1`; `/system/*` → 403 for clients; search scoped |
-| Clients | pagination + sorting; create client auto-creates website + owner; suspend blocks login (403) → reactivate restores it |
-| Orders | paged shape; create computes total from items server-side; detail has items + history; status change appends history; invalid status 400 |
-| Products/categories | category create + duplicate 400; product create with uploaded image; `/uploads/{file}` served 200 |
-| Payments | manual record (`gateway: Manual`), refund workflow statuses, invalid refund status 400 |
-| Bookings | create, status update, invisible to other tenants |
-| Analytics | sales aggregates; CSV export starts with `ref,customer_name,total,status,fulfillment,date`; product performance from real `order_items` |
-| System | health = PostgreSQL + ≥4 migrations + row counts; security events contain `LOGIN_FAILED`; API metrics recorded |
-| Abuse | 5 failed logins → account locked (423 even with correct password) |
-| Audit | LOGIN, CLIENT_CREATED, ORDER_CREATED, ORDER_STATUS, PAYMENT_RECORDED, STAFF_CREATED all present |
+## Conventions
 
-```bash
-npm test        # node --test server/tests/*.test.js
-```
+- Tests are plain `node:test` (no framework install); client uses Vitest 3.
+- Run a single suite by file: `node --test server/tests/security.test.js`
+  (passing a directory is not supported by node --test in this version).
+- Frontend tests mock `fetch` with **contract-shaped** responses (paged
+  endpoints return `{rows,total,…}`; list endpoints return arrays) — a mock
+  shape mismatch shows up as a render failure, which is the point.
+- CI order: `npm test` → `npm --prefix client test` → `npm run build` →
+  `npm audit --omit=dev` (informational).
 
-## 2. Frontend smoke suite — `npm --prefix client test` → **3/3 pass**
+## What each layer proves
 
-Vitest + jsdom + Testing Library; `fetch` is routed to the real API contract
-shapes. Covers: unauthenticated → login page; authenticated → dashboard with
-stats; all 12 routes render without crashing (catches undefined-access and
-hook-shape regressions).
-
-```bash
-npm --prefix client test
-# or: cd client && npx vitest run --environment jsdom
-```
-
-## 3. Build check
-
-```bash
-npm run build    # vite production build (must stay green before any commit)
-```
-
-## 4. Manual E2E pass (through the Vite proxy, 2026-12-20)
-
-`login → dashboard stats → categories → order detail (items+history) → image
-upload + static fetch → CSV export → create client → suspend → login blocked →
-reactivate → login OK → delete temp client → SPA served` — all ✅.
-
-UI checks: login/logout, session persistence, order status flow, search
-(Ctrl+K), notifications, staff enable/disable, password change, settings save,
-mobile sidebar (hamburger) and stacking grids.
+1. **api.test** — the API behaves as documented (contract + happy paths).
+2. **security.test** — the API *refuses* everything it should (hostile input).
+3. **acceptance.test** — the project's 12 acceptance checks hold end-to-end,
+   including backup → extract → open-with-PostgreSQL recovery.
+4. **smoke.test** — the UI mounts every route against real response shapes.
+5. **db:verify** — the persisted schema itself is relationally sound.

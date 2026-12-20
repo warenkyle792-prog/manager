@@ -45,7 +45,13 @@ beforeAll(() => {
     if (u.includes('/api/analytics/customers')) return json([{ name: 'A', email: 'a@b.c', real_orders: 1, lifetime: 500 }]);
     if (u.includes('/api/analytics/products')) return json([{ name: 'P', sku: 'S1', stock: 5, price: 100, sold: 2, revenue: 200, available: true }]);
     if (u.includes('/api/orders?') || u.endsWith('/api/orders')) return json({ rows: [{ id: 1, ref: 'EVT-7001', customer_name: 'Test', total: 100, status: 'Pending', fulfillment: 'pickup', items_count: 2, created_at: '2026-12-20 10:00', client_name: 'Velcor Bakery' }], total: 1, page: 1, limit: 25 });
-    if (u.includes('format=page')) return json({ rows: [{ id: 1, name: 'Velcor Bakery', domain: 'bakery.velcor.com', business_type: 'Bakery', plan: 'Growth', status: 'Active', modules: ['orders','products'], contact_email: 'a@b.c', phone: '', slug: 'bakery' }], total: 1, page: 1, limit: 10 });
+    if (u.includes('format=page')) {
+      if (u.includes('/api/products')) return json({ rows: [{ id: 1, name: 'Sourdough Loaf', sku: 'SL-01', price: 8.5, stock: 24, category: 'Breads', available: true }], total: 1, page: 1, limit: 50 });
+      if (u.includes('/api/customers')) return json({ rows: [{ id: 1, name: 'Jane Wanjiku', email: 'jane@example.com', phone: '0700000001' }], total: 1, page: 1, limit: 50 });
+      if (u.includes('/api/payments')) return json({ rows: [{ id: 1, order_id: 1, amount: 8.5, method: 'M-Pesa', status: 'Paid', transaction_ref: 'MP123' }], total: 1, page: 1, limit: 50 });
+      if (u.includes('/api/orders')) return json({ rows: [{ id: 1, ref: 'EVT-7001', customer_name: 'Test', total: 100, status: 'Pending' }], total: 1, page: 1, limit: 100 });
+      return json({ rows: [{ id: 1, name: 'Velcor Bakery', domain: 'bakery.velcor.com', business_type: 'Bakery', plan: 'Growth', status: 'Active', modules: ['orders','products'], contact_email: 'a@b.c', phone: '', slug: 'bakery' }], total: 1, page: 1, limit: 10 });
+    }
     if (method !== 'GET') return json({ ok: true });
     // unknown GET list endpoints → arrays
     return json([]);

@@ -10,7 +10,10 @@
     "start": "node server/server.js",
     "build": "npm --prefix client run build",
     "test": "node --test server/tests/*.test.js",
-    "test:client": "npm --prefix client run test"
+    "test:client": "npm --prefix client run test",
+    "db:verify": "node scripts/verify-db.mjs",
+    "db:backup": "node scripts/backup.mjs",
+    "db:restore": "node scripts/restore.mjs"
   },
   "dependencies": {
     "@electric-sql/pglite": "^0.6.3",

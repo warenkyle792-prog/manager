@@ -7,7 +7,7 @@ import { post } from '../api';
 export default function Login() {
   const { login } = useAuth();
   const nav = useNavigate();
-  const [email, setEmail] = useState('admin@velcor.com');
+  const [email, setEmail] = useState(import.meta.env.DEV ? 'admin@velcor.com' : '');
   const [password, setPassword] = useState('');
   const [show, setShow] = useState(false);
   const [err, setErr] = useState('');
@@ -81,14 +81,16 @@ export default function Login() {
           </button>
         </form>
 
-        <div className="demo-box">
-          <b style={{ color:'var(--text)' }}>Demo accounts</b><br/>
-          Super Admin: <code>admin@velcor.com</code> / <code>Admin@123</code><br/>
-          VELCOR Staff: <code>staff@velcor.com</code> / <code>Staff@123</code><br/>
-          Client Owner: <code>bakery@velcor.com</code> / <code>Client@123</code><br/>
-          Client Staff: <code>bakerystaff@velcor.com</code> / <code>Client@123</code><br/>
-          <span style={{ fontSize:11 }}>Client logins only see their own business data (tenant isolation).</span>
-        </div>
+        {import.meta.env.DEV && (
+          <div className="demo-box">
+            <b style={{ color:'var(--text)' }}>Demo accounts (development only)</b><br/>
+            Super Admin: <code>admin@velcor.com</code> / <code>Admin@123</code><br/>
+            VELCOR Staff: <code>staff@velcor.com</code> / <code>Staff@123</code><br/>
+            Client Owner: <code>bakery@velcor.com</code> / <code>Client@123</code><br/>
+            Client Staff: <code>bakerystaff@velcor.com</code> / <code>Client@123</code><br/>
+            <span style={{ fontSize:11 }}>Client logins only see their own business data (tenant isolation).</span>
+          </div>
+        )}
       </div>
     </div>
   );

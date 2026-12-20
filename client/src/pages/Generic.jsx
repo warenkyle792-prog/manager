@@ -1,14 +1,22 @@
 import { useEffect, useRef, useState } from 'react';
+import { useLocation } from 'react-router-dom';
 import { Plus, Pencil, Trash2, X, Upload, Layers, Eye, RotateCcw, CheckCircle, CalendarClock } from 'lucide-react';
 import { get, post, put, del, fmtKSh, fmtNum } from '../api';
 import { useAuth } from '../AuthContext';
-import { Spinner, Empty, StatusPill, ConfirmDialog, Toast, Avatar } from '../components/ui';
+import { Spinner, Empty, StatusPill, ConfirmDialog, Toast, Avatar, Pagination } from '../components/ui';
+
+// shared: debounced list loading without a duplicate fetch on mount
+function useFirstRef() {
+  const ref = useRef(false);
+  return ref;
+}
 
 const AVATAR_COLORS = ['#4A4438','#5C5548','#6B6152','#3A3A40','#7A6E5A','#8A7D63','#2E2E33','#6B5D45','#57514A','#45413A','#6E6355','#3F3B34'];
 
 // ---------------- WEBSITES ----------------
 export function WebsitesPage() {
-  const { isMaster, can } = useAuth();
+  const { isMaster, user } = useAuth();
+  const canManage = isMaster || user?.role === 'CLIENT_OWNER'; // staff get read-only
   const [rows, setRows] = useState([]);
   const [clients, setClients] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -54,7 +62,7 @@ export function WebsitesPage() {
     <div>
       <div className="page-head">
         <div><h2>Websites</h2><div className="sub"><span className="gold-rule"/> Register, assign and monitor client websites</div></div>
-        <button className="btn btn-gold" onClick={openNew}><Plus size={16}/> Register Website</button>
+        {canManage && <button className="btn btn-gold" onClick={openNew}><Plus size={16}/> Register Website</button>}
       </div>
       {err && <div className="card" style={{ marginBottom: 12, borderColor: '#5B1F24', color: '#FCA5A5' }}>{err}</div>}
       <div className="table-wrap">
@@ -75,10 +83,10 @@ export function WebsitesPage() {
                   <td style={{ color: w.growth >= 0 ? 'var(--green)' : 'var(--red)' }}>{w.growth >= 0 ? '↑' : '↓'} {Math.abs(w.growth)}%</td>
                   <td style={{ fontSize: 11.5, color: 'var(--muted)' }}>{(Array.isArray(w.modules) ? w.modules : []).length ? w.modules.join(', ') : '—'}</td>
                   <td><div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                    <button className="btn btn-sm" onClick={() => openEdit(w)}><Pencil size={13}/></button>
-                    <button className="btn btn-sm" title="Configure modules & settings" onClick={() => setConfig({ website: { ...w, config: w.config || {} }, modules: Array.isArray(w.modules) ? w.modules : [] })}><Layers size={13}/></button>
+                    {canManage && <button className="btn btn-sm" onClick={() => openEdit(w)}><Pencil size={13}/></button>}
+                    {canManage && <button className="btn btn-sm" title="Configure modules & settings" onClick={() => setConfig({ website: { ...w, config: w.config || {} }, modules: Array.isArray(w.modules) ? w.modules : [] })}><Layers size={13}/></button>}
                     <button className="btn btn-sm" title="View activity" onClick={() => showActivity(w)}><Eye size={13}/></button>
-                    <button className="btn btn-sm btn-danger" onClick={() => setConfirm(w)}><Trash2 size={13}/></button>
+                    {canManage && <button className="btn btn-sm btn-danger" onClick={() => setConfirm(w)}><Trash2 size={13}/></button>}
                   </div></td>
                 </tr>
               ))}
@@ -99,9 +107,9 @@ export function WebsitesPage() {
                   </select></div>}
                 <div className="field"><label>Name *</label><input className="input" required value={form.name} onChange={e => setForm({ ...form, name: e.target.value })}/></div>
                 <div className="field"><label>Domain *</label><input className="input" required value={form.domain} onChange={e => setForm({ ...form, domain: e.target.value })}/></div>
-                <div className="field full"><label>Status</label>
+                {isMaster && <div className="field full"><label>Status</label>
                   <select className="input" value={form.status} onChange={e => setForm({ ...form, status: e.target.value })}><option>Online</option><option>Pending</option><option>Suspended</option></select>
-                </div>
+                </div>}
               </div>
               <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end', marginTop: 16 }}>
                 <button type="button" className="btn" onClick={() => setOpen(false)}>Cancel</button>
@@ -179,11 +187,14 @@ export function WebsitesPage() {
 // ---------------- PRODUCTS (images, categories, availability) ----------------
 export function ProductsPage() {
   const { isMaster, can } = useAuth();
+  const loc = useLocation();
   const [rows, setRows] = useState([]);
+  const [meta, setMeta] = useState({ total: 0, page: 1, limit: 15 });
+  const [page, setPage] = useState(1);
   const [cats, setCats] = useState([]);
   const [clients, setClients] = useState([]);
   const [filterCat, setFilterCat] = useState('');
-  const [q, setQ] = useState('');
+  const [q, setQ] = useState(() => new URLSearchParams(window.location.search).get('q') || '');
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState('');
   const [toast, setToast] = useState('');
@@ -195,16 +206,26 @@ export function ProductsPage() {
   const [confirm, setConfirm] = useState(null);
   const [uploading, setUploading] = useState(false);
   const fileRef = useRef();
+  const firstQ = useFirstRef();
 
   const load = () => {
     setLoading(true);
-    const p = new URLSearchParams();
+    const p = new URLSearchParams({ format: 'page', page: String(page), limit: '15' });
     if (filterCat) p.set('category', filterCat);
     if (q) p.set('q', q);
-    get(`/api/products?${p}`).then(setRows).catch(e => setErr(e.message)).finally(() => setLoading(false));
+    get(`/api/products?${p}`).then(d => { setRows(d.rows); setMeta(d); }).catch(e => setErr(e.message)).finally(() => setLoading(false));
     get('/api/categories').then(setCats).catch(() => {});
   };
-  useEffect(() => { const t = setTimeout(load, q ? 300 : 0); return () => clearTimeout(t); }, [q, filterCat]);
+  useEffect(load, [page]);
+  useEffect(() => {
+    if (firstQ.current) { firstQ.current = false; return; }
+    const t = setTimeout(() => { if (page !== 1) setPage(1); else load(); }, 300);
+    return () => clearTimeout(t);
+  }, [q, filterCat]);
+  useEffect(() => {
+    const uq = new URLSearchParams(loc.search).get('q') || '';
+    if (uq && uq !== q) setQ(uq);
+  }, [loc.search]);
   useEffect(() => { if (isMaster) get('/api/clients').then(setClients).catch(() => {}); }, [isMaster]);
   useEffect(() => { if (toast) { const t = setTimeout(() => setToast(''), 3000); return () => clearTimeout(t); } }, [toast]);
 
@@ -266,7 +287,7 @@ export function ProductsPage() {
         <select className="input" value={filterCat} onChange={e => setFilterCat(e.target.value)}>
           <option value="">All categories</option>{cats.map(c => <option key={c.id}>{c.name}</option>)}
         </select>
-        <div className="spacer"/><span style={{ color: 'var(--muted)', fontSize: 12.5 }}>{rows.length} products</span>
+        <div className="spacer"/><span style={{ color: 'var(--muted)', fontSize: 12.5 }}>{meta.total} products</span>
       </div>
 
       <div className="table-wrap">
@@ -277,7 +298,7 @@ export function ProductsPage() {
               {rows.map(p => (
                 <tr key={p.id}>
                   <td><div style={{ display: 'flex', gap: 10, alignItems: 'center' }}>
-                    {p.image ? <img src={p.image} alt="" style={{ width: 36, height: 36, borderRadius: 8, objectFit: 'cover', border: '1px solid var(--line)' }}/> :
+                    {p.image ? <img src={p.image} alt="" loading="lazy" style={{ width: 36, height: 36, borderRadius: 8, objectFit: 'cover', border: '1px solid var(--line)' }}/> :
                       <div style={{ width: 36, height: 36, borderRadius: 8, background: '#23232A', display: 'grid', placeItems: 'center', fontSize: 15 }}>📦</div>}
                     <div><b>{p.name}</b><div style={{ fontSize: 11, color: 'var(--muted)', maxWidth: 260, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{p.description}</div></div>
                   </div></td>
@@ -361,6 +382,7 @@ export function ProductsPage() {
         </div>
       )}
 
+      <Pagination page={meta.page} limit={meta.limit} total={meta.total} onPage={setPage}/>
       <ConfirmDialog open={!!confirm} title="Delete product?" message={`“${confirm?.name}” will be removed from the catalog. Past order lines referencing it are preserved.`}
         confirmLabel="Delete" onCancel={() => setConfirm(null)} onConfirm={remove}/>
       <Toast message={toast}/>
@@ -371,9 +393,12 @@ export function ProductsPage() {
 // ---------------- CUSTOMERS (profiles + order history) ----------------
 export function CustomersPage() {
   const { isMaster, can } = useAuth();
+  const loc = useLocation();
   const [rows, setRows] = useState([]);
+  const [meta, setMeta] = useState({ total: 0, page: 1, limit: 15 });
+  const [page, setPage] = useState(1);
   const [clients, setClients] = useState([]);
-  const [q, setQ] = useState('');
+  const [q, setQ] = useState(() => new URLSearchParams(window.location.search).get('q') || '');
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState('');
   const [toast, setToast] = useState('');
@@ -382,12 +407,24 @@ export function CustomersPage() {
   const [form, setForm] = useState({ client_id: '', name: '', email: '', phone: '' });
   const [detail, setDetail] = useState(null);
   const [confirm, setConfirm] = useState(null);
+  const firstQ = useFirstRef();
 
   const load = () => {
     setLoading(true);
-    get(`/api/customers${q ? `?q=${encodeURIComponent(q)}` : ''}`).then(setRows).catch(e => setErr(e.message)).finally(() => setLoading(false));
+    const p = new URLSearchParams({ format: 'page', page: String(page), limit: '15' });
+    if (q) p.set('q', q);
+    get(`/api/customers?${p}`).then(d => { setRows(d.rows); setMeta(d); }).catch(e => setErr(e.message)).finally(() => setLoading(false));
   };
-  useEffect(() => { const t = setTimeout(load, q ? 300 : 0); return () => clearTimeout(t); }, [q]);
+  useEffect(load, [page]);
+  useEffect(() => {
+    if (firstQ.current) { firstQ.current = false; return; }
+    const t = setTimeout(() => { if (page !== 1) setPage(1); else load(); }, 300);
+    return () => clearTimeout(t);
+  }, [q]);
+  useEffect(() => {
+    const uq = new URLSearchParams(loc.search).get('q') || '';
+    if (uq && uq !== q) setQ(uq);
+  }, [loc.search]);
   useEffect(() => { if (isMaster) get('/api/clients').then(setClients).catch(() => {}); }, [isMaster]);
   useEffect(() => { if (toast) { const t = setTimeout(() => setToast(''), 3000); return () => clearTimeout(t); } }, [toast]);
 
@@ -420,7 +457,7 @@ export function CustomersPage() {
         <div className="search" style={{ maxWidth: 300, borderRadius: 10 }}>
           <input placeholder="Search name, email or phone…" value={q} onChange={e => setQ(e.target.value)} style={{ background: 'none', border: 'none', outline: 'none', color: 'var(--text)', width: '100%', fontSize: 13 }}/>
         </div>
-        <div className="spacer"/><span style={{ color: 'var(--muted)', fontSize: 12.5 }}>{rows.length} customers</span>
+        <div className="spacer"/><span style={{ color: 'var(--muted)', fontSize: 12.5 }}>{meta.total} customers</span>
       </div>
       <div className="table-wrap">
         {loading ? <Spinner/> : rows.length === 0 ? <Empty message="No customers found."/> : (
@@ -502,6 +539,7 @@ export function CustomersPage() {
         </div>
       )}
 
+      <Pagination page={meta.page} limit={meta.limit} total={meta.total} onPage={setPage}/>
       <ConfirmDialog open={!!confirm} title="Delete customer?" message={`“${confirm?.name}” will be removed. Their past orders remain in history.`}
         confirmLabel="Delete" onCancel={() => setConfirm(null)} onConfirm={remove}/>
       <Toast message={toast}/>
@@ -513,7 +551,10 @@ export function CustomersPage() {
 export function PaymentsPage() {
   const { isMaster, can } = useAuth();
   const [rows, setRows] = useState([]);
+  const [meta, setMeta] = useState({ total: 0, page: 1, limit: 15 });
+  const [page, setPage] = useState(1);
   const [clients, setClients] = useState([]);
+  const [orderOptions, setOrderOptions] = useState([]);
   const [statusF, setStatusF] = useState('');
   const [refundF, setRefundF] = useState('');
   const [loading, setLoading] = useState(true);
@@ -525,13 +566,17 @@ export function PaymentsPage() {
 
   const load = () => {
     setLoading(true);
-    const p = new URLSearchParams();
+    const p = new URLSearchParams({ format: 'page', page: String(page), limit: '15' });
     if (statusF) p.set('status', statusF);
     if (refundF) p.set('refund_status', refundF);
-    get(`/api/payments?${p}`).then(setRows).catch(e => setErr(e.message)).finally(() => setLoading(false));
+    get(`/api/payments?${p}`).then(d => { setRows(d.rows); setMeta(d); }).catch(e => setErr(e.message)).finally(() => setLoading(false));
   };
-  useEffect(load, [statusF, refundF]);
-  useEffect(() => { if (isMaster) get('/api/clients').then(setClients).catch(() => {}); get('/api/settings').then(s => setGateway(s.payment_gateway || 'disabled')).catch(() => {}); }, [isMaster]);
+  useEffect(load, [page, statusF, refundF]);
+  useEffect(() => {
+    if (isMaster) get('/api/clients').then(setClients).catch(() => {});
+    get('/api/settings').then(s => setGateway(s.payment_gateway || 'disabled')).catch(() => {});
+    get('/api/orders?limit=100').then(d => setOrderOptions(d.rows || [])).catch(() => {});
+  }, [isMaster]);
   useEffect(() => { if (toast) { const t = setTimeout(() => setToast(''), 3000); return () => clearTimeout(t); } }, [toast]);
 
   const save = async (e) => {
@@ -563,14 +608,14 @@ export function PaymentsPage() {
       )}
       {err && <div className="card" style={{ marginBottom: 12, borderColor: '#5B1F24', color: '#FCA5A5' }}>{err}</div>}
       <div className="toolbar">
-        <select className="input" value={statusF} onChange={e => setStatusF(e.target.value)}>
+        <select className="input" value={statusF} onChange={e => { setStatusF(e.target.value); setPage(1); }}>
           <option value="">All statuses</option><option>Paid</option><option>Pending</option><option>Failed</option>
         </select>
-        <select className="input" value={refundF} onChange={e => setRefundF(e.target.value)}>
+        <select className="input" value={refundF} onChange={e => { setRefundF(e.target.value); setPage(1); }}>
           <option value="">Any refund state</option><option value="none">No refund</option><option value="requested">Refund requested</option><option value="refunded">Refunded</option>
         </select>
         <div className="spacer"/>
-        <span style={{ color: 'var(--muted)', fontSize: 12.5 }}>{rows.length} records · {fmtKSh(total)} collected (filtered)</span>
+        <span style={{ color: 'var(--muted)', fontSize: 12.5 }}>{meta.total} records · {fmtKSh(total)} collected (current page)</span>
       </div>
       <div className="table-wrap">
         {loading ? <Spinner/> : rows.length === 0 ? <Empty message="No payment records match."/> : (
@@ -602,6 +647,7 @@ export function PaymentsPage() {
         )}
       </div>
 
+      <Pagination page={meta.page} limit={meta.limit} total={meta.total} onPage={setPage}/>
       {open && (
         <div className="modal-back" onClick={() => setOpen(false)}>
           <div className="modal" onClick={e => e.stopPropagation()}>
@@ -621,6 +667,12 @@ export function PaymentsPage() {
                   <select className="input" value={form.status} onChange={e => setForm({ ...form, status: e.target.value })}><option>Paid</option><option>Pending</option><option>Failed</option></select>
                 </div>
                 <div className="field"><label>Transaction reference (optional)</label><input className="input" value={form.transaction_ref} onChange={e => setForm({ ...form, transaction_ref: e.target.value })} placeholder="e.g. MPESA-XF82K1"/></div>
+                <div className="field full"><label>Link to order (optional)</label>
+                  <select className="input" value={form.order_id} onChange={e => setForm({ ...form, order_id: e.target.value })}>
+                    <option value="">No linked order</option>
+                    {orderOptions.map(o => <option key={o.id} value={o.id}>#{o.ref} · {o.customer_name} · {fmtKSh(o.total)} · {o.status}</option>)}
+                  </select>
+                </div>
               </div>
               <div style={{ display: 'flex', gap: 10, justifyContent: 'flex-end', marginTop: 16 }}>
                 <button type="button" className="btn" onClick={() => setOpen(false)}>Cancel</button>
@@ -638,6 +690,7 @@ export function PaymentsPage() {
 // ---------------- BOOKINGS (service businesses) ----------------
 export function BookingsPage() {
   const { isMaster, can } = useAuth();
+  const canUpdate = can('bookings:update');
   const [rows, setRows] = useState([]);
   const [clients, setClients] = useState([]);
   const [statusF, setStatusF] = useState('');
@@ -680,7 +733,7 @@ export function BookingsPage() {
     <div>
       <div className="page-head">
         <div><h2>Bookings</h2><div className="sub"><span className="gold-rule"/> Appointments & services scheduling</div></div>
-        <button className="btn btn-gold" onClick={() => setOpen(true)}><Plus size={16}/> New Booking</button>
+        {canUpdate && <button className="btn btn-gold" onClick={() => setOpen(true)}><Plus size={16}/> New Booking</button>}
       </div>
       {err && <div className="card" style={{ marginBottom: 12, borderColor: '#5B1F24', color: '#FCA5A5' }}>{err}</div>}
       <div className="toolbar">
@@ -701,12 +754,14 @@ export function BookingsPage() {
                   <td>{b.service}</td>
                   {isMaster && <td>{b.client_name}</td>}
                   <td>
-                    <select className="input" style={{ padding: '5px 8px', fontSize: 12 }} value={b.status} onChange={e => update(b, { status: e.target.value })}>
-                      {BOOKING_STATUSES.map(s => <option key={s}>{s}</option>)}
-                    </select>
+                    {canUpdate ? (
+                      <select className="input" style={{ padding: '5px 8px', fontSize: 12 }} value={b.status} onChange={e => update(b, { status: e.target.value })}>
+                        {BOOKING_STATUSES.map(s => <option key={s}>{s}</option>)}
+                      </select>
+                    ) : <StatusPill value={b.status}/>}
                   </td>
                   <td style={{ fontSize: 12, color: 'var(--muted)', maxWidth: 200, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{b.notes || '—'}</td>
-                  <td><button className="btn btn-sm btn-danger" onClick={() => setConfirm(b)}><Trash2 size={13}/></button></td>
+                  <td>{canUpdate && <button className="btn btn-sm btn-danger" onClick={() => setConfirm(b)}><Trash2 size={13}/></button>}</td>
                 </tr>
               ))}
             </tbody>

@@ -272,6 +272,88 @@ CREATE INDEX IF NOT EXISTS idx_notifications_user ON notifications(user_id);`
     sql: `
 ALTER TABLE products ADD COLUMN IF NOT EXISTS category_id INTEGER REFERENCES categories(id) ON DELETE SET NULL;
 CREATE INDEX IF NOT EXISTS idx_products_category ON products(category_id);`
+  },
+  {
+    // Phase 2 hardening: session revocation, integrity constraints, uniqueness.
+    // All statements are re-runnable (DO blocks / IF NOT EXISTS); data was
+    // verified clean before these constraints were introduced.
+    name: '005_phase2_hardening',
+    sql: `
+-- session revocation: JWT carries this version; bumping it invalidates all sessions
+ALTER TABLE users ADD COLUMN IF NOT EXISTS session_version INTEGER NOT NULL DEFAULT 0;
+
+-- status integrity (application already validates; database enforces too)
+DO $$ BEGIN
+  UPDATE orders SET status='Pending' WHERE status NOT IN ('Pending','Confirmed','Processing','Ready for Pickup','Out for Delivery','Completed','Cancelled');
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname='chk_orders_status') THEN
+    ALTER TABLE orders ADD CONSTRAINT chk_orders_status CHECK (status IN ('Pending','Confirmed','Processing','Ready for Pickup','Out for Delivery','Completed','Cancelled'));
+  END IF;
+END $$;
+DO $$ BEGIN
+  UPDATE orders SET fulfillment='pickup' WHERE fulfillment NOT IN ('pickup','delivery');
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname='chk_orders_fulfillment') THEN
+    ALTER TABLE orders ADD CONSTRAINT chk_orders_fulfillment CHECK (fulfillment IN ('pickup','delivery'));
+  END IF;
+END $$;
+DO $$ BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname='chk_orders_total') THEN
+    ALTER TABLE orders ADD CONSTRAINT chk_orders_total CHECK (total >= 0);
+  END IF;
+END $$;
+DO $$ BEGIN
+  UPDATE clients SET status='Active' WHERE status NOT IN ('Active','Pending','Suspended');
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname='chk_clients_status') THEN
+    ALTER TABLE clients ADD CONSTRAINT chk_clients_status CHECK (status IN ('Active','Pending','Suspended'));
+  END IF;
+END $$;
+DO $$ BEGIN
+  UPDATE websites SET status='Online' WHERE status NOT IN ('Online','Pending','Suspended');
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname='chk_websites_status') THEN
+    ALTER TABLE websites ADD CONSTRAINT chk_websites_status CHECK (status IN ('Online','Pending','Suspended'));
+  END IF;
+END $$;
+DO $$ BEGIN
+  UPDATE bookings SET status='Pending' WHERE status NOT IN ('Pending','Confirmed','Completed','Cancelled');
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname='chk_bookings_status') THEN
+    ALTER TABLE bookings ADD CONSTRAINT chk_bookings_status CHECK (status IN ('Pending','Confirmed','Completed','Cancelled'));
+  END IF;
+END $$;
+DO $$ BEGIN
+  UPDATE payments SET status='Paid' WHERE status NOT IN ('Paid','Pending','Failed');
+  UPDATE payments SET refund_status='none' WHERE refund_status NOT IN ('none','requested','refunded');
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname='chk_payments_status') THEN
+    ALTER TABLE payments ADD CONSTRAINT chk_payments_status CHECK (status IN ('Paid','Pending','Failed') AND refund_status IN ('none','requested','refunded'));
+  END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname='chk_payments_amount') THEN
+    ALTER TABLE payments ADD CONSTRAINT chk_payments_amount CHECK (amount >= 0);
+  END IF;
+END $$;
+DO $$ BEGIN
+  UPDATE products SET status='Active' WHERE status NOT IN ('Active','Low Stock','Out of Stock');
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname='chk_products_status') THEN
+    ALTER TABLE products ADD CONSTRAINT chk_products_status CHECK (status IN ('Active','Low Stock','Out of Stock'));
+  END IF;
+END $$;
+DO $$ BEGIN
+  UPDATE subscriptions SET status='Active' WHERE status NOT IN ('Active','Trial','Suspended','Cancelled');
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname='chk_subscriptions_status') THEN
+    ALTER TABLE subscriptions ADD CONSTRAINT chk_subscriptions_status CHECK (status IN ('Active','Trial','Suspended','Cancelled'));
+  END IF;
+END $$;
+
+-- SKU must be unique per client (dedupe first, then constrain; data verified clean)
+UPDATE products p SET sku = p.sku || '-' || p.id
+ WHERE EXISTS (SELECT 1 FROM products p2 WHERE p2.client_id = p.client_id AND p2.sku = p.sku AND p2.id < p.id);
+DO $$ BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname='uq_products_client_sku') THEN
+    ALTER TABLE products ADD CONSTRAINT uq_products_client_sku UNIQUE (client_id, sku);
+  END IF;
+END $$;
+
+-- hot-path indexes
+CREATE INDEX IF NOT EXISTS idx_orders_website ON orders(website_id);
+CREATE INDEX IF NOT EXISTS idx_order_items_product ON order_items(product_id);
+CREATE INDEX IF NOT EXISTS idx_users_session ON users(session_version);`
   }
 ];
 
@@ -316,4 +398,18 @@ export async function getSetting(k, d = '') {
 export async function setSetting(k, v) {
   await q('INSERT INTO settings (key, value) VALUES ($1,$2) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value',
     [k, String(v)]);
+}
+
+// ---------- maintenance helpers ----------
+// API metrics are telemetry: keep 7 days, drop the rest (called at boot + daily).
+export async function cleanupMetrics() {
+  try {
+    await q("DELETE FROM api_metrics WHERE created_at < now() - interval '7 days'");
+  } catch { /* never break startup on cleanup failure */ }
+}
+
+// Online backup: PGlite consistent snapshot of the whole data directory (tar).
+export async function backupDataDir() {
+  const blob = await db.dumpDataDir();
+  return Buffer.from(await blob.arrayBuffer());
 }

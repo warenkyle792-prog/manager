@@ -3,6 +3,11 @@
 Modern multi-tenant administration platform: master client management, per-client
 back-office, RBAC, audit trail, real analytics — React + REST + PostgreSQL.
 
+**Phase 2 (current):** production config guards, session revocation, upload
+hardening, maintenance mode, online backup/restore, API pagination, complete
+client-staff permission UI, Ctrl/Cmd-K search, and a fully black/beige
+responsive interface. See `docs/PHASE2_REPORT.md`.
+
 **Stack:** React 18 (Vite) · Express REST API · PostgreSQL via
 [`@electric-sql/pglite`](https://pglite.dev) (embedded Postgres, real SQL) ·
 JWT sessions + httpOnly cookies · bcrypt · CSRF double-submit.
@@ -41,11 +46,15 @@ npm start              # API on :3001 (set SERVE_CLIENT=1 to serve client/dist)
 |---|---|
 | `PORT` | API port (default `3001`) |
 | `DB_PATH` | PostgreSQL data directory (default `server/data/velcor-pg`) |
-| `JWT_SECRET` | Session signing secret — **must** be set in production (≥ 32 chars) |
-| `NODE_ENV` | `production` enables secure cookies, static serving, live Stripe keys |
-| `STRIPE_SECRET_KEY` / `STRIPE_PUBLISHABLE_KEY` | Optional live gateway credentials |
-| `SERVE_CLIENT` | `1` to serve `client/dist` from the API process |
-| `RATE_LIMIT_*` | See `docs/DEPLOYMENT.md` |
+| `JWT_SECRET` | Session signing secret — **required** in production (≥ 32 chars; server refuses to boot otherwise) |
+| `NODE_ENV` | `production` enables secure cookies, skips demo seed, strict CORS default |
+| `ADMIN_EMAIL` / `ADMIN_PASSWORD` | First-boot admin provisioning on an empty database |
+| `SERVE_CLIENT` | `1` to serve `client/dist` from the API process (single-origin) |
+| `CORS_ORIGIN` | Explicit browser origins for cross-origin API access |
+| `SESSION_HOURS` | Default session lifetime (runtime-capped 1–72 h) |
+| `STRIPE_SECRET_KEY` / `MPESA_*` | Optional live gateway credentials (env-only) |
+
+Full reference: `.env.example` and `docs/DEPLOYMENT.md`.
 
 Never commit `.env`. No secrets ship in the frontend bundle — it only talks to
 `/api` and reads server-issued cookies.
@@ -53,9 +62,12 @@ Never commit `.env`. No secrets ship in the frontend bundle — it only talks to
 ## Tests
 
 ```bash
-npm test                          # 32 API integration tests (spawned server, fresh DB)
-npm --prefix client test          # frontend component smoke tests (jsdom)
-# or: cd client && npx vitest run --environment jsdom
+npm test                          # 64 tests: API contract (32) + security (18) + acceptance (14)
+npm --prefix client test          # 3 frontend route smoke tests (jsdom)
+npm run build                     # production bundle check
+npm run db:verify                 # schema audit (FKs, orphans, duplicates, indexes)
+npm run db:backup                 # online DB backup → server/backups/*.tar.gz
+# restore: node scripts/restore.mjs <backup.tar.gz> --yes   (API stopped)
 ```
 
 ## Seeded development accounts (local only)
@@ -75,22 +87,24 @@ created through the UI.
 
 ```
 server/            Express REST API
-  db.js            PGlite wrapper + migration runner (migrations 001–004)
-  migrations/      SQL: 001_init_core, 002_phase1, 003_indexes, 004_product_category_fk
-  seed.js          Idempotent development seed (skipped when users exist)
-  server.js        Routes, RBAC, tenancy, CSRF, rate limits, audit, metrics
+  db.js            PGlite wrapper + migration runner (migrations 001–005)
+  seed.js          Idempotent development seed (skipped in production)
+  server.js        Routes, RBAC, tenancy, CSRF, rate limits, audit, metrics,
+                   maintenance mode, backups, pagination
   uploads/         Uploaded images (served at /uploads, gitignored)
-  tests/           node:test integration suite
+  tests/           api · security · acceptance suites (node:test)
+scripts/           backup · restore · verify-db
 client/            React SPA
   src/App.jsx      Shell: sidebar, top bar, search, notifications, routing
   src/pages/       Dashboard, Clients, Orders, More, Generic, Login
   src/components/  Shared UI (buttons, tables, dialogs, toasts, …)
   src/__tests__/   Vitest smoke tests
-docs/              ARCHITECTURE · SECURITY · DEPLOYMENT · TESTING · PHASE1_REPORT
+docs/              ARCHITECTURE · SECURITY · DEPLOYMENT · TESTING · PHASE1_REPORT · PHASE2_REPORT
 ```
 
 ## Documentation
 
+- `docs/PHASE2_REPORT.md` — **Phase 2 delivery report** (acceptance checklist, test results, fixes)
 - `docs/PHASE1_REPORT.md` — Phase 1 completion report (features, migrations, tests, limitations)
 - `docs/ARCHITECTURE.md` — system architecture & REST contract
 - `docs/SECURITY.md` — threat model and implemented controls

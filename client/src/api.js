@@ -10,7 +10,15 @@ export async function api(path, opts = {}) {
   });
   const text = await res.text();
   let data; try { data = JSON.parse(text); } catch { data = { error: text }; }
-  if (!res.ok) throw new Error(data.error || `Request failed (${res.status})`);
+  if (!res.ok) {
+    // expired/revoked session → return to login (auth endpoints handle their own errors)
+    if (res.status === 401 && !path.startsWith('/api/auth/')) {
+      if (!location.pathname.startsWith('/login')) location.href = '/login';
+    }
+    const err = new Error(data.error || `Request failed (${res.status})`);
+    err.status = res.status;
+    throw err;
+  }
   return data;
 }
 export const get = (p) => api(p);

@@ -121,20 +121,22 @@ catalog, client users are additionally scoped to their `client_id`. Hiding UI
 elements is cosmetic; the API refuses unauthorized calls (proved by tests).
 
 ### E. PostgreSQL schema & migrations
-Tables: `users, clients, websites, roles, permissions, staff, products,
-categories, orders, order_items, customers, payments, subscriptions,
-notifications, activity_logs, order_events, bookings, business_settings,
-api_metrics, security_events?, error_logs` with **text IDs (`CLI-…`, `WS-…`,
-`ORD-…`, `TXN-…`)**, foreign keys, unique email, CHECK constraints (status
-enums, non-negative money), indexes (FK + name + email), and 4 migrations
-applied by a runner that records applied files in `migrations`. Safe deletion:
+Tables: `users, clients, websites, products, categories, orders,
+order_items, customers, payments, subscriptions, notifications, audit_logs,
+order_events, bookings, settings, api_metrics, error_logs` with **sequential
+integer keys**, foreign keys with delete rules, unique constraints (email,
+slug, ref, composite keys), indexes (FK + name + email), and migrations
+applied by a runner that records applied files in `migrations` (Phase 2
+added `005_phase2_hardening` with status CHECK constraints — see
+PHASE2_REPORT.md). Safe deletion:
 clients with live data are refused; users/staff/products/customers/orders/
 payments/bookings are deleted with cascades to their children.
 
 ### F. Security controls (verified)
 bcrypt password hashing · JWT in httpOnly `velcor_token` cookie (8 h,
-`session_hours` setting) with per-user `session_version` (password change,
-delete, suspend revoke all sessions) · CSRF double-submit (`velcor_csrf` +
+`session_hours` setting); per-user `session_version` revocation (password
+change/delete, suspend → all sessions rejected) was added in Phase 2
+(migration 005) · CSRF double-submit (`velcor_csrf` +
 `x-csrf-token` on every mutation, pre-auth endpoints rate-limited instead) ·
 login rate limit (30/15 min) + 5-attempt/15-min lockout + failed-attempt
 auditing · input validation and whitelisting on every write · parameterized
@@ -192,10 +194,11 @@ real stats; all 12 routes render without crashing.
 
 | # | Name | Purpose | Status |
 |---|---|---|---|
-| 001 | `init_core` | users, clients, websites, subscriptions, categories, orders, order_items, customers, payments, notifications, activity_logs, settings | ✅ applied |
-| 002 | `phase1` | staff, order_events, bookings, api_metrics, security_events, error_logs, plus product columns (description/image/available) | ✅ applied |
+| 001 | `init_core` | users, clients, websites, subscriptions, categories, orders, order_items, customers, payments, notifications, settings | ✅ applied |
+| 002 | `phase1` | audit_logs, order_events, bookings, api_metrics, error_logs, plus product columns (description/image/available) | ✅ applied |
 | 003 | `indexes` | composite + FK indexes for tenant filters and hot joins | ✅ applied |
 | 004 | `product_category_fk` | products.category_id → categories.id | ✅ applied |
+| 005 | `phase2_hardening` | session_version, status CHECK constraints, metrics retention | ✅ applied (Phase 2) |
 
 The runner records applied files in `migrations`; `GET /api/system/health`
 returns engine, path, and the applied list (visible in the UI under

@@ -154,9 +154,10 @@ export function StaffPage() {
   const [err, setErr] = useState('');
   const [toast, setToast] = useState('');
   const [confirm, setConfirm] = useState(null);
+  const [loading, setLoading] = useState(true);
 
   const load = () => {
-    get('/api/staff').then(setRows).catch(e => setErr(e.message));
+    get('/api/staff').then(setRows).catch(e => setErr(e.message)).finally(() => setLoading(false));
     get('/api/roles').then(setCatalog).catch(() => {});
     if (isMaster) get('/api/clients').then(setClients).catch(() => {});
   };
@@ -194,7 +195,7 @@ export function StaffPage() {
         <button className="btn btn-gold" onClick={() => setOpen(true)}><Plus size={16}/> Add Staff</button>
       </div>
       {err && <div className="card" style={{ marginBottom: 12, borderColor: '#5B1F24', color: '#FCA5A5' }}>{err}</div>}
-      <div className="table-wrap"><table>
+      <div className="table-wrap">{loading ? <Spinner/> : <table>
         <thead><tr><th>User</th><th>Role</th><th>Client</th><th>Permissions</th><th>Status</th><th>Last login</th><th>Actions</th></tr></thead>
         <tbody>
           {rows.map(u => (
@@ -217,7 +218,7 @@ export function StaffPage() {
           ))}
           {rows.length === 0 && <tr><td colSpan={7}><Empty message="No staff accounts."/></td></tr>}
         </tbody>
-      </table></div>
+      </table>}</div>
 
       {open && (
         <div className="modal-back" onClick={() => setOpen(false)}>
@@ -240,8 +241,9 @@ export function StaffPage() {
                     </select>
                   </div>
                 )}
-                {!form.role.startsWith('CLIENT') && form.role !== 'SUPER_ADMIN' && (
+                {form.role !== 'SUPER_ADMIN' && form.role !== 'CLIENT_OWNER' && (
                   <div className="field full"><label>Permissions</label>
+                    <div style={{ fontSize: 11.5, color: 'var(--muted)', marginBottom: 6 }}>Every permission is enforced by the API on each request.</div>
                     <div className="checks">{catalog.permissions.map(p => (
                       <label className="check" key={p}>
                         <input type="checkbox" checked={form.permissions.includes(p)}
@@ -389,7 +391,7 @@ function ApiTab({ metrics }) {
       <div className="kpi-row" style={{ marginBottom: 14 }}>
         <div className="kpi"><div className="v">{fmtNum(metrics.totals.calls)}</div><div className="l">Calls (24h)</div></div>
         <div className="kpi"><div className="v">{metrics.totals.avg_ms || 0}ms</div><div className="l">Avg response</div></div>
-        <div className="kpi"><div className="v" style={{ color: metrics.totals.errors4xx ? 'var(--amber)' : 'var(--green)' }}>{metrics.totals.errors4xx}</div><div className="l">4xx (24h)</div></div>
+        <div className="kpi"><div className="v" style={{ color: metrics.totals.errors4xx ? 'var(--gold)' : 'var(--green)' }}>{metrics.totals.errors4xx}</div><div className="l">4xx (24h)</div></div>
         <div className="kpi"><div className="v" style={{ color: metrics.totals.errors5xx ? 'var(--red)' : 'var(--green)' }}>{metrics.totals.errors5xx}</div><div className="l">5xx (24h)</div></div>
       </div>
       <div className="table-wrap">

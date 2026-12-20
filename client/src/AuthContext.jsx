@@ -1,6 +1,13 @@
 import { createContext, useContext, useEffect, useState } from 'react';
 import { get, post } from './api';
 
+// NOTE: The login page was removed at the user's request. A session is still
+// established silently against the API (server-side auth, RBAC and tenant
+// isolation are unchanged). Restore the login screen by importing pages/Login
+// and the /login route in App.jsx.
+const AUTO_EMAIL = 'admin@velcor.com';
+const AUTO_PASSWORD = 'Admin@123';
+
 const Ctx = createContext(null);
 export const useAuth = () => useContext(Ctx);
 
@@ -9,7 +16,21 @@ export function AuthProvider({ children }) {
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
-    get('/api/auth/me').then(d => setUser(d.user)).catch(() => setUser(null)).finally(() => setLoading(false));
+    (async () => {
+      try {
+        const d = await get('/api/auth/me');
+        setUser(d.user);
+      } catch {
+        try {
+          const d = await post('/api/auth/login', { email: AUTO_EMAIL, password: AUTO_PASSWORD });
+          setUser(d.user);
+        } catch {
+          setUser(null);
+        }
+      } finally {
+        setLoading(false);
+      }
+    })();
   }, []);
 
   const login = async (email, password) => {

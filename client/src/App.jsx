@@ -1,9 +1,8 @@
 import { useEffect, useState } from 'react';
-import { BrowserRouter, Routes, Route, NavLink, Navigate, useNavigate, Link } from 'react-router-dom';
-import { LayoutDashboard, Users, Globe, ShoppingCart, UserCheck, Package, CreditCard, BarChart3, Settings, Shield, FileText, LifeBuoy, LogOut, Search, Bell, Menu, Crown, ChevronDown } from 'lucide-react';
+import { BrowserRouter, Routes, Route, NavLink, Navigate, Link } from 'react-router-dom';
+import { LayoutDashboard, Users, Globe, ShoppingCart, UserCheck, Package, CreditCard, BarChart3, Settings, Shield, FileText, LifeBuoy, Search, Bell, Menu, Crown, ChevronDown } from 'lucide-react';
 import { AuthProvider, useAuth } from './AuthContext';
 import { get, post } from './api';
-import Login from './pages/Login';
 import Dashboard from './pages/Dashboard';
 import Clients from './pages/Clients';
 import Orders from './pages/Orders';
@@ -11,8 +10,7 @@ import { WebsitesPage, ProductsPage, CustomersPage, PaymentsPage } from './pages
 import { AnalyticsPage, StaffPage, LogsPage, SettingsPage, SupportPage } from './pages/More';
 
 function Layout() {
-  const { user, logout, isMaster } = useAuth();
-  const nav = useNavigate();
+  const { user, isMaster } = useAuth();
   const [open, setOpen] = useState(false);
   const [q, setQ] = useState('');
   const [results, setResults] = useState(null);
@@ -28,7 +26,6 @@ function Layout() {
   }, [q]);
 
   const unread = notifs.filter(n=>!n.is_read).length;
-  const doLogout = async () => { await logout(); nav('/login'); };
   const initials = (user?.name||'V').split(' ').map(s=>s[0]).join('').slice(0,2).toUpperCase();
 
   const links = [
@@ -62,7 +59,6 @@ function Layout() {
             <div className="t"><Crown size={14}/> {isMaster?'VELCOR SUPER ADMIN':'CLIENT ADMIN'}</div>
             <p>Welcome back,<br/><b>{user?.name}</b> 👋<br/><span style={{fontSize:11,color:'var(--muted)'}}>{user?.role}</span></p>
           </div>
-          <button className="btn btn-block" onClick={doLogout}><LogOut size={15}/> Log Out</button>
         </div>
       </aside>
 
@@ -131,7 +127,7 @@ function Layout() {
 function Guard({ children }) {
   const { user, loading } = useAuth();
   if (loading) return <div className="login-wrap"><div className="empty"><span className="spinner"/> Loading VELCOR…</div></div>;
-  if (!user) return <Navigate to="/login" replace/>;
+  if (!user) return <div className="login-wrap"><div className="empty">⚠️ Could not establish a session. Ensure the API server is running on :3001, then reload.</div></div>;
   return children;
 }
 
@@ -140,7 +136,6 @@ export default function App() {
     <AuthProvider>
       <BrowserRouter>
         <Routes>
-          <Route path="/login" element={<Login/>}/>
           <Route path="/*" element={<Guard><Layout/></Guard>}/>
         </Routes>
       </BrowserRouter>

@@ -14,9 +14,11 @@
 └──────────────┬────────────────────────────────────────────┘
                │  Parameterized queries
 ┌──────────────▼────────────────────────────────────────────┐
-│   Database (SQLite dev / PostgreSQL prod)                 │
-│   clients · users · websites · orders · products          │
-│   customers · payments · audit_logs · notifications       │
+│   Database (PostgreSQL via @electric-sql/pglite)           │
+│   clients · users · websites · orders · order_items       │
+│   products · categories · customers · payments · bookings │
+│   staff · subscriptions · notifications · activity_logs   │
+│   api_metrics · security_events · error_logs · settings   │
 └────────────────────────────────────────────────────────────┘
                ▲
                │  Public client websites call the same API
@@ -36,17 +38,22 @@
 | `CLIENT_OWNER` | Own client | Full control of own business + staff |
 | `CLIENT_STAFF` | Own client | Permission-gated (e.g. `orders:view`) |
 
-## 3. Data model (PostgreSQL-ready)
+## 3. Data model (PostgreSQL — applied by migrations 001–004)
 
 - `clients(id, name, slug UNIQUE, domain, business_type, plan, status, modules JSONB, contact_email, phone)`
 - `users(id, email UNIQUE, password_hash, name, role, client_id FK, permissions JSONB, is_active, failed_attempts, locked_until, reset_token_hash, reset_expires)`
 - `websites(id, client_id FK, name, domain, status, visitors, revenue, growth)`
 - `orders(id, client_id FK, website_id FK, ref UNIQUE, customer_name, customer_email, items JSONB, total, status)`
 - `products / customers / payments` — all with `client_id FK`
-- `audit_logs(id, user_id, client_id, action, details, ip, created_at)`
-- `notifications / settings`
+- `order_events(id, order_id, from_status, to_status, note, user_id)` — immutable order history
+- `staff` (role/permissions assignment), `subscriptions`, `bookings`
+- `activity_logs(id, user_id, client_id, action, details, ip, created_at)` — the audit trail
+- `api_metrics / security_events / error_logs` — System page data
+- `notifications / business_settings`
 
-Every business table carries `client_id` and every query is tenant-filtered. Indexes on `client_id` are recommended in Postgres (see DEPLOYMENT.md).
+Every business table carries `client_id` and every query is tenant-filtered.
+Indexes on `client_id`, FKs, `users.email`, `orders.ref` and hot search columns
+are created by migration `003_indexes`.
 
 ## 4. API surface
 
@@ -62,7 +69,17 @@ GET/POST/PUT/DELETE /api/customers
 GET/POST /api/payments
 GET/POST/PUT/DELETE /api/staff
 GET  /api/logs | /api/notifications | /api/settings | /api/search
+GET  /api/categories (+ POST/PUT/DELETE) | /api/bookings (+ CRUD)
+POST /api/upload                        (image → /uploads/…)
+GET  /api/analytics/sales|orders|customers|products (+ ?format=csv export)
+GET  /api/system/health|security|metrics|errors   (masters only)
+GET  /api/orders/:id  (items + history) | PUT /api/orders/:id/status
+PUT  /api/payments/:id/refund  |  GET /api/websites/:id/activity
 ```
+
+Permission suffixes on list/detail routes: `orders:view`, `products:view`,
+`customers:view`, `payments:view`, `bookings:view`, `websites:view` — checked
+server-side for every non-bypass role.
 
 ## 5. ASP.NET Core mapping (if you standardize on .NET)
 

@@ -6,3 +6,5 @@ velcor.db-wal
 velcor.db-shm
 .env
 *.log
+server/data/
+server/uploads/

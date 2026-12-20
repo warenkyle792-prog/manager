@@ -17,7 +17,8 @@ export default function Clients() {
   const [err, setErr] = useState('');
   const [toast, setToast] = useState('');
 
-  const load = () => get('/api/clients').then(setRows).catch(e=>setErr(e.message));
+  // NOTE: block body so the effect never receives a Promise as cleanup.
+  const load = () => { get('/api/clients').then(setRows).catch(e=>setErr(e.message)); };
   useEffect(load, []);
   useEffect(()=>{ if(toast){ const t=setTimeout(()=>setToast(''),3000); return ()=>clearTimeout(t);} },[toast]);
 

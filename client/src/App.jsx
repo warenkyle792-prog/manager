@@ -17,7 +17,8 @@ function Layout() {
   const [notifs, setNotifs] = useState([]);
   const [showNotifs, setShowNotifs] = useState(false);
 
-  const loadNotifs = () => get('/api/notifications').then(setNotifs).catch(()=>{});
+  // NOTE: must NOT return the promise — useEffect treats a returned value as cleanup.
+  const loadNotifs = () => { get('/api/notifications').then(setNotifs).catch(()=>{}); };
   useEffect(loadNotifs, []);
   useEffect(() => {
     if (!q.trim()) { setResults(null); return; }

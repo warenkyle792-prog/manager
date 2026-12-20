@@ -13,7 +13,10 @@ export function CrudPage({ title, subtitle, endpoint, columns, fields, createLab
   const [form, setForm] = useState({});
   const [err, setErr] = useState('');
   const [toast, setToast] = useState('');
-  const load = () => { get(endpoint).then(setRows).catch(e=>setErr(e.message)); get('/api/clients').then(setClients).catch(()=>{}); };
+  const load = () => {
+    get(endpoint).then(d => setRows(Array.isArray(d) ? d : [])).catch(e=>setErr(e.message));
+    get('/api/clients').then(d => setClients(Array.isArray(d) ? d : [])).catch(()=>{});
+  };
   useEffect(load, []);
   useEffect(()=>{ if(toast){ const t=setTimeout(()=>setToast(''),3000); return ()=>clearTimeout(t);} },[toast]);
 

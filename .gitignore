@@ -1,0 +1,8 @@
+node_modules/
+client/node_modules/
+client/dist/
+velcor.db
+velcor.db-wal
+velcor.db-shm
+.env
+*.log

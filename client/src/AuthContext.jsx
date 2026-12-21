@@ -12,7 +12,21 @@ export function AuthProvider({ children }) {
   useEffect(() => {
     get('/api/auth/me')
       .then(d => { setUser(d.user); setClient(d.client || null); })
-      .catch(() => { setUser(null); setClient(null); })
+      .catch(async () => {
+        // Development preview: the login page is removed — sign in silently
+        // with the seeded admin account so the app opens at the dashboard.
+        // Production builds (import.meta.env.DEV === false) keep normal login.
+        if (import.meta.env.DEV) {
+          try {
+            const d = await post('/api/auth/login', { email: 'admin@velcor.com', password: 'Admin@123' });
+            setUser(d.user);
+            try { const m = await get('/api/auth/me'); setClient(m.client || null); } catch { setClient(null); }
+            return;
+          } catch { /* fall through to anonymous */ }
+        }
+        setUser(null);
+        setClient(null);
+      })
       .finally(() => setLoading(false));
   }, []);
 

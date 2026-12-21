@@ -190,12 +190,23 @@ function Guard({ children }) {
   return children;
 }
 
+// The login page is not part of the normal flow: in development the app
+// auto sign-ins silently (see AuthContext), so an authenticated visit to
+// /login bounces straight to the dashboard. The form remains only as a
+// production/fallback path when no session exists.
+function LoginRoute() {
+  const { user, loading } = useAuth();
+  if (loading) return <div className="login-wrap"><div className="empty"><span className="spinner"/> Loading VELCOR…</div></div>;
+  if (user) return <Navigate to="/" replace/>;
+  return <Login />;
+}
+
 export default function App() {
   return (
     <AuthProvider>
       <BrowserRouter>
         <Routes>
-          <Route path="/login" element={<Login/>}/>
+          <Route path="/login" element={<LoginRoute/>}/>
           <Route path="/*" element={<Guard><Layout/></Guard>}/>
         </Routes>
       </BrowserRouter>

@@ -31,7 +31,7 @@ beforeAll(() => {
     const u = String(url);
     const method = (opts.method || 'GET').toUpperCase();
     if (u.includes('/api/auth/me')) return AUTH_MODE === 'in' ? json({ user }) : unauthorized();
-    if (u.includes('/api/auth/login')) return AUTH_MODE === 'in' ? json({ user }) : unauthorized();
+    if (u.includes('/api/auth/login')) return (AUTH_MODE === 'in' || AUTH_MODE === 'auto') ? json({ user }) : unauthorized();
     if (u.includes('/api/dashboard/stats')) return json(stats);
     if (u.includes('/api/notifications')) return json([]);
     if (u.includes('/api/search')) return json({ clients: [], websites: [], orders: [], products: [], customers: [] });
@@ -71,6 +71,15 @@ describe('VELCOR app smoke', () => {
     await renderApp();
     await waitFor(() => expect(screen.getByText('Sign In Securely')).toBeTruthy(), { timeout: 5000 });
     expect(screen.getByText(/Email address/)).toBeTruthy();
+    cleanup();
+  });
+
+  it('opens straight at the dashboard with no login page (silent dev sign-in)', async () => {
+    AUTH_MODE = 'auto'; // no session yet, credentials accepted — login screen must never appear
+    window.history.pushState({}, '', '/');
+    await renderApp();
+    await waitFor(() => expect(screen.getByText('Total Clients')).toBeTruthy(), { timeout: 5000 });
+    expect(screen.queryByText('Sign In Securely')).toBeNull();
     cleanup();
   });
 
